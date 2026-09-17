@@ -1,0 +1,13 @@
+# Ignore MetaTrader build artifacts
+*.ex5
+*.ex4
+*.log
+*.drv
+*.dat
+
+# OS / editor junk
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
