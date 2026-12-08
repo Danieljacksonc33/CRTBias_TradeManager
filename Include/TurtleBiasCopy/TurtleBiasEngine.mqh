@@ -13,6 +13,7 @@
 #define TURTLE_LBL_2 "CRT_TB_CANDLE_2"
 #define TURTLE_LBL_3 "CRT_TB_CANDLE_3"
 #define TURTLE_DOL   "CRT_TB_DOL"
+#define TURTLE_DOL2  "CRT_TB_DOL2"
 #define TURTLE_C150  "CRT_TB_C1_50"
 #define TURTLE_SWEEP "CRT_TB_SWEEP"
 
@@ -23,9 +24,12 @@ private:
    datetime        m_lastBar;
    bool            m_seeded;
    ENUM_TIMEFRAMES m_tf;
-   double          m_dol;          // DOL price
+   double          m_dol;          // DOL1 price
+   datetime        m_dol_bar_t;    // bias-TF bar that printed DOL1 extreme
    datetime        m_dol_c1_time;  // C1 time when DOL was last reset
    int             m_dol_side;     // +1 bull (high side), -1 bear (low side), 0 off
+   double          m_dol2;         // DOL2 = next more-extreme closed W1
+   datetime        m_dol2_bar_t;   // W1 bar that owns DOL2
    bool            m_drawVisuals;  // CRT: false = scan-only (Words must not wipe chart)
 
    ENUM_TURTLE_BIAS_KIND KindFrom(const BiasType t) const
@@ -103,6 +107,79 @@ private:
    {
       ObjectDelete(0, TURTLE_DOL);
       ObjectDelete(0, TURTLE_DOL + "_LBL");
+      ObjectDelete(0, TURTLE_DOL2);
+      ObjectDelete(0, TURTLE_DOL2 + "_LBL");
+   }
+
+   void ClearDOL2Only() const
+   {
+      ObjectDelete(0, TURTLE_DOL2);
+      ObjectDelete(0, TURTLE_DOL2 + "_LBL");
+   }
+
+   // Same ladder idea as Model One H4 1→2: next older closed W1 more extreme than DOL1.
+   // Bull/high side → older weekly high > dol1; bear/low side → older weekly low < dol1.
+   bool FindDOL2Weekly(const string sym, const datetime dol1BarT, const double dol1,
+                       const int side, datetime &outT, double &outPx) const
+   {
+      outT = 0;
+      outPx = 0.0;
+      if(sym == "" || dol1BarT <= 0 || dol1 <= 0.0 || side == 0)
+         return(false);
+
+      SymbolSelect(sym, true);
+      double dummy[];
+      CopyClose(sym, PERIOD_W1, 0, 128, dummy);
+
+      const int sec = PeriodSeconds(PERIOD_W1);
+      if(sec <= 0)
+         return(false);
+
+      int prevSh = iBarShift(sym, PERIOD_W1, dol1BarT, false);
+      if(prevSh < 0)
+         prevSh = iBarShift(sym, PERIOD_W1, dol1BarT, true);
+      if(prevSh < 0)
+         return(false);
+
+      const datetime prevOpen = iTime(sym, PERIOD_W1, prevSh);
+      if(prevOpen <= 0)
+         return(false);
+
+      const int bars = iBars(sym, PERIOD_W1);
+      const int lim = MathMin(bars - 1, 128);
+      for(int sh = prevSh + 1; sh <= lim; sh++)
+      {
+         const datetime tOpen = iTime(sym, PERIOD_W1, sh);
+         if(tOpen <= 0)
+            continue;
+         const datetime tClose = tOpen + (datetime)sec;
+         if(tClose > prevOpen)
+            continue;
+         if(TimeCurrent() < tClose)
+            continue; // forming week only
+
+         if(side > 0)
+         {
+            const double hi = iHigh(sym, PERIOD_W1, sh);
+            if(hi > dol1)
+            {
+               outT = tOpen;
+               outPx = hi;
+               return(true);
+            }
+         }
+         else
+         {
+            const double lo = iLow(sym, PERIOD_W1, sh);
+            if(lo < dol1)
+            {
+               outT = tOpen;
+               outPx = lo;
+               return(true);
+            }
+         }
+      }
+      return(false);
    }
 
    void ClearC150() const
@@ -207,10 +284,74 @@ private:
       ObjectSetString(0, TURTLE_C150 + "_LBL", OBJPROP_TEXT, "C1-50");
    }
 
-   // DOL = extreme of the bias context, waiting OR active:
-   //   Bearish bias → C1 low, then any lower wick after C1
-   //   Bullish bias → C1 high, then any higher wick after C1
-   // Side follows BO/origin (bias direction), not the RET label.
+   bool DOLPriceTouches(const double hi, const double lo, const double level,
+                        const int side) const
+   {
+      if(level <= 0.0 || side == 0 || hi <= 0.0 || lo <= 0.0)
+         return(false);
+      if(side > 0)
+         return(hi >= level); // bull draw — tagged the high
+      return(lo <= level);    // bear draw — tagged the low
+   }
+
+   // DOL2 → DOL1; find next weekly extreme for new DOL2.
+   bool PromoteDOLOnTouch(const string sym, const int side)
+   {
+      if(side == 0 || m_dol2 <= 0.0 || m_dol2_bar_t <= 0)
+         return(false);
+
+      m_dol = m_dol2;
+      m_dol_bar_t = m_dol2_bar_t;
+      m_dol2 = 0.0;
+      m_dol2_bar_t = 0;
+
+      if(!FindDOL2Weekly(sym, m_dol_bar_t, m_dol, side, m_dol2_bar_t, m_dol2))
+      {
+         m_dol2 = 0.0;
+         m_dol2_bar_t = 0;
+         ClearDOL2Only();
+      }
+      return(true);
+   }
+
+   // How far price has already reached from C1 (closed + forming).
+   void DOLReachFromC1(const string sym, const ENUM_TIMEFRAMES tf,
+                       const datetime c1t, const int side,
+                       double &reach, datetime &reachBarT) const
+   {
+      reach = (side < 0) ? m_bias.GetLow() : m_bias.GetHigh();
+      reachBarT = c1t;
+
+      const int sh1 = iBarShift(sym, tf, c1t, false);
+      if(sh1 < 0)
+         return;
+
+      // Closed bars + forming 0 (live wick can tag DOL1)
+      for(int sh = sh1; sh >= 0; sh--)
+      {
+         if(side < 0)
+         {
+            const double lo = iLow(sym, tf, sh);
+            if(lo > 0.0 && lo < reach)
+            {
+               reach = lo;
+               reachBarT = (datetime)iTime(sym, tf, sh);
+            }
+         }
+         else
+         {
+            const double hi = iHigh(sym, tf, sh);
+            if(hi > 0.0 && hi > reach)
+            {
+               reach = hi;
+               reachBarT = (datetime)iTime(sym, tf, sh);
+            }
+         }
+      }
+   }
+
+   // DOL1 / DOL2 ladder: seed from bias extreme, then on each touch of DOL1
+   // promote DOL2→DOL1 and find the next weekly extreme (keep both moving).
    void UpdateDOL(const string sym, const ENUM_TIMEFRAMES tf)
    {
       const datetime c1t = m_bias.GetC1Time();
@@ -219,59 +360,77 @@ private:
       if(side == 0 || c1t <= 0 || !m_bias.HasC1())
       {
          m_dol = 0.0;
+         m_dol_bar_t = 0;
          m_dol_c1_time = 0;
          m_dol_side = 0;
+         m_dol2 = 0.0;
+         m_dol2_bar_t = 0;
          ClearDOL();
          return;
       }
 
-      // New C1 or side flip → reset DOL to C1 extreme
+      double reach = 0.0;
+      datetime reachBarT = 0;
+      DOLReachFromC1(sym, tf, c1t, side, reach, reachBarT);
+      if(reach <= 0.0)
+      {
+         ClearDOL();
+         return;
+      }
+
+      // New C1 or side flip → reset ladder from current reach
       if(c1t != m_dol_c1_time || side != m_dol_side)
       {
          m_dol_c1_time = c1t;
          m_dol_side = side;
-         m_dol = (side < 0) ? m_bias.GetLow() : m_bias.GetHigh();
-      }
-
-      const int sh1 = iBarShift(sym, tf, c1t, false);
-      if(sh1 < 0)
-      {
-         ClearDOL();
-         return;
-      }
-
-      // Recompute from C1 through last CLOSED bar only (exclude forming 0)
-      m_dol = (side < 0) ? m_bias.GetLow() : m_bias.GetHigh();
-      for(int sh = sh1; sh >= 1; sh--)
-      {
-         if(side < 0)
+         m_dol = reach;
+         m_dol_bar_t = reachBarT;
+         m_dol2 = 0.0;
+         m_dol2_bar_t = 0;
+         if(!FindDOL2Weekly(sym, m_dol_bar_t, m_dol, side, m_dol2_bar_t, m_dol2))
          {
-            const double lo = iLow(sym, tf, sh);
-            if(lo < m_dol)
-               m_dol = lo;
-         }
-         else
-         {
-            const double hi = iHigh(sym, tf, sh);
-            if(hi > m_dol)
-               m_dol = hi;
+            m_dol2 = 0.0;
+            m_dol2_bar_t = 0;
          }
       }
 
-      DrawDOL(sym, tf, c1t);
+      // Price already at/through DOL1 → DOL1 takes DOL2's seat; DOL2 steps further.
+      int guard = 0;
+      while(guard++ < 64 &&
+            m_dol > 0.0 &&
+            DOLPriceTouches(reach, reach, m_dol, side) &&
+            m_dol2 > 0.0 && m_dol2_bar_t > 0)
+      {
+         if(!PromoteDOLOnTouch(sym, side))
+            break;
+      }
+
+      if(m_dol2 <= 0.0)
+         ClearDOL2Only();
+
+      DrawDOL(sym, tf);
+      DrawDOL2(sym);
    }
 
-   void DrawDOL(const string sym, const ENUM_TIMEFRAMES tf, const datetime t0) const
+   void DrawDOL(const string sym, const ENUM_TIMEFRAMES tf) const
    {
-      if(m_dol <= 0.0 || t0 <= 0)
+      if(m_dol <= 0.0 || m_dol_bar_t <= 0)
       {
          ClearDOL();
          return;
       }
 
-      // Short segment only (~2 bias-TF bars), no ray
-      const int sec = (int)PeriodSeconds(tf);
-      const datetime tEnd = t0 + (datetime)(sec * 2);
+      const datetime t0 = m_dol_bar_t;
+      // Prefer W1 stub length when DOL1 sits on a weekly bar (after promote).
+      int sec = PeriodSeconds(PERIOD_W1);
+      const int wsh = iBarShift(sym, PERIOD_W1, t0, true);
+      if(wsh < 0 || iTime(sym, PERIOD_W1, wsh) != t0)
+         sec = (int)PeriodSeconds(tf);
+      if(sec <= 0)
+         sec = (int)PeriodSeconds(tf);
+
+      const datetime tEnd = t0 + (datetime)sec;
+      const color clr = (m_dol_side < 0 ? clrOrangeRed : clrLime);
       if(ObjectFind(0, TURTLE_DOL) < 0)
       {
          ObjectCreate(0, TURTLE_DOL, OBJ_TREND, 0, t0, m_dol, tEnd, m_dol);
@@ -280,9 +439,9 @@ private:
          ObjectSetInteger(0, TURTLE_DOL, OBJPROP_SELECTABLE, false);
          ObjectSetInteger(0, TURTLE_DOL, OBJPROP_HIDDEN, true);
          ObjectSetInteger(0, TURTLE_DOL, OBJPROP_BACK, true);
-         ObjectSetString(0, TURTLE_DOL, OBJPROP_TEXT, "DOL");
+         ObjectSetString(0, TURTLE_DOL, OBJPROP_TEXT, "DOL1");
       }
-      ObjectSetInteger(0, TURTLE_DOL, OBJPROP_COLOR, (m_dol_side < 0 ? clrOrangeRed : clrLime));
+      ObjectSetInteger(0, TURTLE_DOL, OBJPROP_COLOR, clr);
       ObjectSetInteger(0, TURTLE_DOL, OBJPROP_WIDTH, 2);
       ObjectSetInteger(0, TURTLE_DOL, OBJPROP_STYLE, STYLE_SOLID);
       ObjectSetInteger(0, TURTLE_DOL, OBJPROP_RAY_RIGHT, false);
@@ -299,9 +458,58 @@ private:
          ObjectSetInteger(0, TURTLE_DOL + "_LBL", OBJPROP_ANCHOR, ANCHOR_LEFT);
       }
       ObjectMove(0, TURTLE_DOL + "_LBL", 0, tEnd, m_dol);
-      ObjectSetInteger(0, TURTLE_DOL + "_LBL", OBJPROP_COLOR,
-                     (m_dol_side < 0 ? clrOrangeRed : clrLime));
-      ObjectSetString(0, TURTLE_DOL + "_LBL", OBJPROP_TEXT, "DOL");
+      ObjectSetInteger(0, TURTLE_DOL + "_LBL", OBJPROP_COLOR, clr);
+      ObjectSetString(0, TURTLE_DOL + "_LBL", OBJPROP_TEXT, "DOL1");
+   }
+
+   void DrawDOL2(const string sym) const
+   {
+      if(m_dol2 <= 0.0 || m_dol2_bar_t <= 0 || m_dol_side == 0)
+      {
+         ClearDOL2Only();
+         return;
+      }
+
+      const int sec = PeriodSeconds(PERIOD_W1);
+      if(sec <= 0)
+      {
+         ClearDOL2Only();
+         return;
+      }
+
+      const datetime t0 = m_dol2_bar_t;
+      const datetime tEnd = t0 + (datetime)sec;
+      const color clr = (m_dol_side < 0 ? clrOrangeRed : clrLime);
+
+      if(ObjectFind(0, TURTLE_DOL2) < 0)
+      {
+         ObjectCreate(0, TURTLE_DOL2, OBJ_TREND, 0, t0, m_dol2, tEnd, m_dol2);
+         ObjectSetInteger(0, TURTLE_DOL2, OBJPROP_RAY_LEFT, false);
+         ObjectSetInteger(0, TURTLE_DOL2, OBJPROP_RAY_RIGHT, false);
+         ObjectSetInteger(0, TURTLE_DOL2, OBJPROP_SELECTABLE, false);
+         ObjectSetInteger(0, TURTLE_DOL2, OBJPROP_HIDDEN, true);
+         ObjectSetInteger(0, TURTLE_DOL2, OBJPROP_BACK, true);
+         ObjectSetString(0, TURTLE_DOL2, OBJPROP_TEXT, "DOL2");
+      }
+      ObjectSetInteger(0, TURTLE_DOL2, OBJPROP_COLOR, clr);
+      ObjectSetInteger(0, TURTLE_DOL2, OBJPROP_WIDTH, 2);
+      ObjectSetInteger(0, TURTLE_DOL2, OBJPROP_STYLE, STYLE_SOLID);
+      ObjectSetInteger(0, TURTLE_DOL2, OBJPROP_RAY_RIGHT, false);
+      ObjectMove(0, TURTLE_DOL2, 0, t0, m_dol2);
+      ObjectMove(0, TURTLE_DOL2, 1, tEnd, m_dol2);
+
+      if(ObjectFind(0, TURTLE_DOL2 + "_LBL") < 0)
+      {
+         ObjectCreate(0, TURTLE_DOL2 + "_LBL", OBJ_TEXT, 0, tEnd, m_dol2);
+         ObjectSetInteger(0, TURTLE_DOL2 + "_LBL", OBJPROP_SELECTABLE, false);
+         ObjectSetInteger(0, TURTLE_DOL2 + "_LBL", OBJPROP_HIDDEN, true);
+         ObjectSetString(0, TURTLE_DOL2 + "_LBL", OBJPROP_FONT, "Arial");
+         ObjectSetInteger(0, TURTLE_DOL2 + "_LBL", OBJPROP_FONTSIZE, 9);
+         ObjectSetInteger(0, TURTLE_DOL2 + "_LBL", OBJPROP_ANCHOR, ANCHOR_LEFT);
+      }
+      ObjectMove(0, TURTLE_DOL2 + "_LBL", 0, tEnd, m_dol2);
+      ObjectSetInteger(0, TURTLE_DOL2 + "_LBL", OBJPROP_COLOR, clr);
+      ObjectSetString(0, TURTLE_DOL2 + "_LBL", OBJPROP_TEXT, "DOL2");
    }
 
    void SyncCtx(STurtleContext &ctx)
@@ -426,8 +634,11 @@ public:
       m_seeded  = false;
       m_tf      = PERIOD_W1;
       m_dol = 0.0;
+      m_dol_bar_t = 0;
       m_dol_c1_time = 0;
       m_dol_side = 0;
+      m_dol2 = 0.0;
+      m_dol2_bar_t = 0;
       m_drawVisuals = true;
    }
 
@@ -440,8 +651,11 @@ public:
       m_seeded  = false;
       m_tf      = PERIOD_W1;
       m_dol = 0.0;
+      m_dol_bar_t = 0;
       m_dol_c1_time = 0;
       m_dol_side = 0;
+      m_dol2 = 0.0;
+      m_dol2_bar_t = 0;
       if(m_drawVisuals)
       {
          ClearCandleLabels();
