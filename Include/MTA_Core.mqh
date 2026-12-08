@@ -1,11 +1,14 @@
 //+------------------------------------------------------------------+
-//| MTA_Core.mqh — My Trade Assistant management logic (unchanged)   |
-//| Does NOT open trades. Manages open positions by RR steps.        |
+//| MTA_Core.mqh — open-trade management. Does NOT open trades.      |
+//| 1R breakeven. TP stays at CRT high (buy) or CRT low (sell).      |
+//| Take it only when that distance is at least 3R plus spread.     |
+//| One pip before that target, SwingTrail runs and the target is off.|
 //+------------------------------------------------------------------+
 #ifndef MTA_CORE_MQH
 #define MTA_CORE_MQH
 
 #include <Trade\Trade.mqh>
+#include "SwingTrail.mqh"
 
 #define CF_MAX_TRACK 128
 
@@ -14,12 +17,91 @@ struct SCFTrack
    ulong  ticket;
    double risk;          // original |entry-SL|
    double orig_sl;       // original SL price (for half-SL)
+   double orig_tp;       // first seen TP (for arm-after-TP-touch)
    bool   half_done;
    bool   be_done;
    bool   lock05_done;    // 2R → +0.5R
-   bool   trail_checked;  // 3R momentum check done
-   bool   runner;         // swing trail forever
+   bool   lock80_done;    // 2.5R, no TP → +0.80R
+   bool   lock100_done;   // 3R, no TP → +1R
+   bool   runner;         // 1 pip before CRT target → SwingTrail armed
 };
+
+int    g_cf_crtSide = 0;
+double g_cf_crtHigh = 0.0;
+double g_cf_crtLow  = 0.0;
+
+void CF_SetCrtTarget(const int side, const double crtHigh, const double crtLow)
+{
+   g_cf_crtSide = side;
+   g_cf_crtHigh = crtHigh;
+   g_cf_crtLow  = crtLow;
+}
+
+double CF_Spread(const string symbol)
+{
+   const double bid = SymbolInfoDouble(symbol, SYMBOL_BID);
+   const double ask = SymbolInfoDouble(symbol, SYMBOL_ASK);
+   if(bid <= 0.0 || ask < bid)
+      return(0.0);
+   return(ask - bid);
+}
+
+double CF_Pip(const string symbol)
+{
+   const double point = SymbolInfoDouble(symbol, SYMBOL_POINT);
+   if(point <= 0.0)
+      return(0.0);
+   const int digits = (int)SymbolInfoInteger(symbol, SYMBOL_DIGITS);
+   if(digits == 3 || digits == 5)
+      return(point * 10.0);
+   return(point);
+}
+
+double CF_CrtTarget(const long type, const double entry)
+{
+   if(entry <= 0.0)
+      return(0.0);
+   if(type == POSITION_TYPE_BUY)
+   {
+      if(g_cf_crtSide != 1 || g_cf_crtHigh <= entry)
+         return(0.0);
+      return(g_cf_crtHigh);
+   }
+   if(g_cf_crtSide != -1 || g_cf_crtLow <= 0.0 || g_cf_crtLow >= entry)
+      return(0.0);
+   return(g_cf_crtLow);
+}
+
+// Buy: CRT high is at least 3R plus spread. Sell: CRT low, same distance.
+bool CF_RewardOk(const long type, const double entry, const double risk, const double spread)
+{
+   if(entry <= 0.0 || risk <= 0.0 || spread < 0.0)
+      return(false);
+   const double target = CF_CrtTarget(type, entry);
+   if(target <= 0.0)
+      return(false);
+   const double reward = (type == POSITION_TYPE_BUY) ? (target - entry) : (entry - target);
+   const double need = risk * 3.0 + spread;
+   return(reward >= need);
+}
+
+// Bullish buy: the CRT high itself. Bearish sell: the CRT low itself.
+double CF_DefaultTp(const long type, const double entry, const double risk, const double spread)
+{
+   if(!CF_RewardOk(type, entry, risk, spread))
+      return(0.0);
+   return(CF_CrtTarget(type, entry));
+}
+
+bool CF_OnePipBeforeTarget(const long type, const double bid, const double ask,
+                           const double target, const double pip)
+{
+   if(target <= 0.0 || pip <= 0.0 || bid <= 0.0 || ask <= 0.0)
+      return(false);
+   if(type == POSITION_TYPE_BUY)
+      return(bid >= target - pip);
+   return(ask <= target + pip);
+}
 
 CTrade   g_cf_trade;
 SCFTrack g_cf_track[CF_MAX_TRACK];
@@ -38,7 +120,7 @@ int CF_EnsureTrack(const ulong ticket, const double risk, const double origSl)
    int idx = CF_FindTrack(ticket);
    if(idx >= 0)
    {
-      if(risk > g_cf_track[idx].risk)
+      if(g_cf_track[idx].risk <= 0.0 && risk > 0.0)
          g_cf_track[idx].risk = risk;
       if(g_cf_track[idx].orig_sl <= 0.0 && origSl > 0.0)
          g_cf_track[idx].orig_sl = origSl;
@@ -51,13 +133,87 @@ int CF_EnsureTrack(const ulong ticket, const double risk, const double origSl)
    g_cf_track[idx].ticket        = ticket;
    g_cf_track[idx].risk          = risk;
    g_cf_track[idx].orig_sl       = origSl;
+   g_cf_track[idx].orig_tp       = 0.0;
    g_cf_track[idx].half_done     = false;
    g_cf_track[idx].be_done       = false;
    g_cf_track[idx].lock05_done   = false;
-   g_cf_track[idx].trail_checked = false;
+   g_cf_track[idx].lock80_done   = false;
+   g_cf_track[idx].lock100_done  = false;
    g_cf_track[idx].runner        = false;
    g_cf_track_count++;
    return(idx);
+}
+
+bool CF_Modify(const ulong ticket, const double newSl, const double newTp,
+               const int digits, const string note);
+
+string CF_RunKey(const ulong ticket)
+{
+   return("CF_RUN_" + IntegerToString((long)ticket));
+}
+
+string CF_OrigTpKey(const ulong ticket)
+{
+   return("CF_OTP_" + IntegerToString((long)ticket));
+}
+
+void CF_RememberOrigTp(const ulong ticket, const int idx, const double liveTp)
+{
+   if(idx < 0 || ticket == 0)
+      return;
+   if(liveTp > 0.0)
+   {
+      g_cf_track[idx].orig_tp = liveTp;
+      GlobalVariableSet(CF_OrigTpKey(ticket), liveTp);
+      return;
+   }
+   if(g_cf_track[idx].orig_tp > 0.0)
+      return;
+   if(GlobalVariableCheck(CF_OrigTpKey(ticket)))
+   {
+      const double saved = GlobalVariableGet(CF_OrigTpKey(ticket));
+      if(saved > 0.0)
+         g_cf_track[idx].orig_tp = saved;
+   }
+}
+
+bool CF_PriceAtTp(const long type, const double bid, const double ask,
+                  const double tpLevel, const double point)
+{
+   if(tpLevel <= 0.0 || point <= 0.0 || bid <= 0.0 || ask <= 0.0)
+      return(false);
+   if(type == POSITION_TYPE_BUY)
+      return(bid + point * 0.5 >= tpLevel);
+   return(ask - point * 0.5 <= tpLevel);
+}
+
+// Arm runner only after TP touch; clear broker TP before arm (strict).
+bool CF_ArmAtTp(const ulong ticket, const int idx, const long type,
+                const double sl, const double tp,
+                const double bid, const double ask, const double point, const int digits)
+{
+   if(g_cf_track[idx].runner || GlobalVariableCheck(CF_RunKey(ticket)))
+   {
+      g_cf_track[idx].runner = true;
+      if(tp > 0.0)
+         CF_Modify(ticket, sl, 0.0, digits, "runner: clear leftover TP");
+      return(true);
+   }
+
+   CF_RememberOrigTp(ticket, idx, tp);
+   const double tpLevel = (tp > 0.0) ? tp : g_cf_track[idx].orig_tp;
+   if(!CF_PriceAtTp(type, bid, ask, tpLevel, point))
+      return(false);
+
+   if(tp > 0.0)
+   {
+      if(!CF_Modify(ticket, sl, 0.0, digits, "TP reached — trail armed"))
+         return(false);
+   }
+
+   g_cf_track[idx].runner = true;
+   GlobalVariableSet(CF_RunKey(ticket), 1.0);
+   return(true);
 }
 
 void CF_PruneClosed()
@@ -66,6 +222,9 @@ void CF_PruneClosed()
    {
       if(PositionSelectByTicket(g_cf_track[i].ticket))
          continue;
+      const ulong t = g_cf_track[i].ticket;
+      GlobalVariableDel(CF_RunKey(t));
+      GlobalVariableDel(CF_OrigTpKey(t));
       for(int j = i; j < g_cf_track_count - 1; j++)
          g_cf_track[j] = g_cf_track[j + 1];
       g_cf_track_count--;
@@ -74,7 +233,7 @@ void CF_PruneClosed()
 
 bool CF_PositionMatchesFilters(const string symbol, const ulong magic)
 {
-   if(InpOnlyChartSymbol && symbol != _Symbol)
+   if(symbol != _Symbol)
       return(false);
    if(InpUseMagicFilter && magic != InpMagic)
       return(false);
@@ -151,147 +310,45 @@ bool CF_Modify(const ulong ticket, const double newSl, const double newTp,
 
 void CF_Notify(const string msg)
 {
-   if(InpAlertPopup)
-      Alert(msg);
-   if(InpAlertPush)
-   {
-      if(!SendNotification(msg))
-         Print("CRTBias+Trademanager: SendNotification failed");
-   }
-   if(InpAlertEmail)
-   {
-      if(!SendMail("CRTBias+Trademanager", msg))
-         Print("CRTBias+Trademanager: SendMail failed");
-   }
+   // Trail, breakeven, and pending-cancel stay in the Experts log. No popup or push.
+   Print(msg);
 }
 
-bool CF_HasStrongMomentum(const string symbol, const long type, const double entry)
+// M2 SwingTrail — same body-close BOS rule as RatPoison (Musumari / W/M).
+bool CF_SwingTrailSl(const string symbol, const long type,
+                     const double currentSl, const double bid, const double ask,
+                     const double point, double &outSl, const datetime sinceTime)
 {
-   int lb = InpMomLookback;
-   if(lb < 4) lb = 4;
+   return(SwingTrailSuggestSlForPosition(symbol, type, currentSl, bid, ask, point,
+                                         outSl, sinceTime));
+}
 
-   MqlRates rates[];
-   ArraySetAsSeries(rates, true);
-   if(CopyRates(symbol, InpTrailTF, 0, lb + 1, rates) < lb)
-      return(false);
-
-   int need = InpMomMinCloses;
-   if(need < 1) need = 1;
-   int streak = 0;
-   for(int i = 1; i <= need && i < lb; i++)
-   {
-      if(type == POSITION_TYPE_BUY && rates[i - 1].close > rates[i].close)
-         streak++;
-      else if(type == POSITION_TYPE_SELL && rates[i - 1].close < rates[i].close)
-         streak++;
-      else
-         break;
-   }
-   if(streak < need)
-      return(false);
-
-   double o = rates[1].open, h = rates[1].high, l = rates[1].low, c = rates[1].close;
-   double range = h - l;
-   if(range <= 0.0) return(false);
-   if(MathAbs(c - o) / range < InpMomMinBodyFrac) return(false);
-   if(type == POSITION_TYPE_BUY && c <= o) return(false);
-   if(type == POSITION_TYPE_SELL && c >= o) return(false);
-
+double CF_SlAtRisk(const long type, const double entry, const double risk, const double rMult)
+{
    if(type == POSITION_TYPE_BUY)
-   {
-      double extreme = rates[0].high;
-      for(int i = 1; i < lb; i++)
-         if(rates[i].high > extreme) extreme = rates[i].high;
-      double impulse = extreme - entry;
-      if(impulse <= 0.0) return(false);
-      double pullback = extreme - rates[0].close;
-      if(pullback < 0.0) pullback = 0.0;
-      return(pullback / impulse <= InpMaxRetracePct);
-   }
-
-   double extreme = rates[0].low;
-   for(int i = 1; i < lb; i++)
-      if(rates[i].low < extreme) extreme = rates[i].low;
-   double impulse = entry - extreme;
-   if(impulse <= 0.0) return(false);
-   double pullback = rates[0].close - extreme;
-   if(pullback < 0.0) pullback = 0.0;
-   return(pullback / impulse <= InpMaxRetracePct);
+      return(entry + rMult * risk);
+   return(entry - rMult * risk);
 }
 
-bool CF_IsSwingHigh(const MqlRates &rates[], const int i, const int wings, const int total)
+void CF_RaiseSl(const long type, const double candidate, double &targetSl,
+                const double point, bool &changed)
 {
-   if(i < wings || i + wings >= total) return(false);
-   for(int k = 1; k <= wings; k++)
+   if(candidate <= 0.0)
+      return;
+   if(CF_IsBetterSl(type, candidate, targetSl, point))
    {
-      if(rates[i].high <= rates[i - k].high) return(false);
-      if(rates[i].high <= rates[i + k].high) return(false);
+      targetSl = candidate;
+      changed = true;
    }
-   return(true);
 }
 
-bool CF_IsSwingLow(const MqlRates &rates[], const int i, const int wings, const int total)
+void CF_MarkSlReached(bool &flag, const long type, const double candidate,
+                      const double curSl, const double point)
 {
-   if(i < wings || i + wings >= total) return(false);
-   for(int k = 1; k <= wings; k++)
-   {
-      if(rates[i].low >= rates[i - k].low) return(false);
-      if(rates[i].low >= rates[i + k].low) return(false);
-   }
-   return(true);
-}
-
-bool CF_LastSwingLow(const string symbol, double &swingPrice)
-{
-   swingPrice = 0.0;
-   int wings = MathMax(1, InpSwingBars);
-   int need = MathMax(InpSwingLookback, wings * 2 + 5);
-   MqlRates rates[];
-   ArraySetAsSeries(rates, true);
-   int n = CopyRates(symbol, InpTrailTF, 0, need, rates);
-   if(n < wings * 2 + 3) return(false);
-   for(int i = wings; i < n - wings; i++)
-   {
-      if(CF_IsSwingLow(rates, i, wings, n))
-      {
-         swingPrice = rates[i].low;
-         return(true);
-      }
-   }
-   return(false);
-}
-
-bool CF_LastSwingHigh(const string symbol, double &swingPrice)
-{
-   swingPrice = 0.0;
-   int wings = MathMax(1, InpSwingBars);
-   int need = MathMax(InpSwingLookback, wings * 2 + 5);
-   MqlRates rates[];
-   ArraySetAsSeries(rates, true);
-   int n = CopyRates(symbol, InpTrailTF, 0, need, rates);
-   if(n < wings * 2 + 3) return(false);
-   for(int i = wings; i < n - wings; i++)
-   {
-      if(CF_IsSwingHigh(rates, i, wings, n))
-      {
-         swingPrice = rates[i].high;
-         return(true);
-      }
-   }
-   return(false);
-}
-
-double CF_SwingTrailSl(const string symbol, const long type, const double point)
-{
-   double swing = 0.0;
-   double buf = (double)InpSwingBufferPts * point;
-   if(type == POSITION_TYPE_BUY)
-   {
-      if(!CF_LastSwingLow(symbol, swing)) return(0.0);
-      return(swing - buf);
-   }
-   if(!CF_LastSwingHigh(symbol, swing)) return(0.0);
-   return(swing + buf);
+   if(flag || candidate <= 0.0)
+      return;
+   if(!CF_IsBetterSl(type, candidate, curSl, point))
+      flag = true;
 }
 
 void CF_ManagePositions()
@@ -350,130 +407,114 @@ void CF_ManagePositions()
       double profitDist = (type == POSITION_TYPE_BUY) ? (bid - entry) : (entry - ask);
       double profitR = profitDist / risk;
 
-      // --- Runner: trail forever ---
+      bool wasRunner = g_cf_track[idx].runner;
+      bool wasBe     = g_cf_track[idx].be_done;
+
+      CF_RememberOrigTp(ticket, idx, tp);
+      if(GlobalVariableCheck(CF_RunKey(ticket)))
+         g_cf_track[idx].runner = true;
+
+      const double spread = CF_Spread(symbol);
+      const double crtTarget = CF_CrtTarget(type, entry);
+      const bool rewardOk = CF_RewardOk(type, entry, risk, spread);
+      if(rewardOk && CF_OnePipBeforeTarget(type, bid, ask, crtTarget, CF_Pip(symbol)))
+      {
+         g_cf_track[idx].runner = true;
+         GlobalVariableSet(CF_RunKey(ticket), 1.0);
+      }
+
+      const bool trailing = g_cf_track[idx].runner;
+
+      double stepSl = sl;
+      bool stepChanged = false;
+      if(profitR >= 1.0)
+         CF_RaiseSl(type, entry, stepSl, point, stepChanged);
+
+      double targetSl = stepSl;
+      bool slChanged = stepChanged;
+      bool trailPending = false;
+
+      if(trailing)
+      {
+         const datetime opened = (datetime)PositionGetInteger(POSITION_TIME);
+         double trail = targetSl;
+         if(CF_SwingTrailSl(symbol, type, targetSl, bid, ask, point, trail, opened))
+         {
+            CF_RaiseSl(type, trail, targetSl, point, slChanged);
+            trailPending = true;
+         }
+      }
+
+      double useTp = tp;
+      bool tpChanged = false;
+      if(trailing)
+      {
+         if(tp > 0.0)
+         {
+            useTp = 0.0;
+            tpChanged = true;
+         }
+      }
+      else
+      {
+         const double wantTp = CF_DefaultTp(type, entry, risk, spread);
+         if(wantTp > 0.0 && MathAbs(wantTp - tp) > point * 0.5)
+         {
+            useTp = wantTp;
+            tpChanged = true;
+         }
+      }
+
+      if(slChanged || tpChanged)
+      {
+         string note = "TP set";
+         if(trailPending)
+            note = StringFormat("SwingTrail BOS @ %.2fR", profitR);
+         else if(trailing)
+            note = "1 pip before TP — trail on";
+         else if(slChanged)
+            note = "1:1 breakeven";
+         bool ok = CF_Modify(ticket, targetSl, useTp, digits, note);
+         if(!ok && trailPending && targetSl != stepSl)
+         {
+            ok = CF_Modify(ticket, stepSl, useTp, digits, "breakeven, trail pending");
+            if(ok)
+            {
+               targetSl = stepSl;
+               trailPending = false;
+            }
+         }
+         if(ok)
+         {
+            sl = targetSl;
+            tp = useTp;
+            if(trailPending)
+               SwingTrailConfirmApplied(symbol);
+         }
+      }
+
+      if(profitR >= 1.0)
+         CF_MarkSlReached(g_cf_track[idx].be_done, type, entry, sl, point);
+
       if(g_cf_track[idx].runner)
-      {
          runners++;
-         double trail = CF_SwingTrailSl(symbol, type, point);
-         if(trail > 0.0)
-         {
-            // Floor trail at +0.5R lock (keep profit in bag)
-            double floorSl = (type == POSITION_TYPE_BUY)
-                             ? (entry + InpLock05SlR * risk)
-                             : (entry - InpLock05SlR * risk);
-            if(type == POSITION_TYPE_BUY && trail < floorSl) trail = floorSl;
-            if(type == POSITION_TYPE_SELL && trail > floorSl) trail = floorSl;
 
-            if(CF_IsBetterSl(type, trail, sl, point) || tp > 0.0)
-            {
-               double useSl = CF_IsBetterSl(type, trail, sl, point) ? trail : sl;
-               if(CF_Modify(ticket, useSl, 0.0, digits,
-                            StringFormat("trail forever @ %.2fR", profitR)))
-                  lastNote = StringFormat("trail %.2fR", profitR);
-            }
-            else
-               lastNote = StringFormat("runner %.2fR", profitR);
-         }
-         continue;
-      }
-
-      // --- 1R: move SL halfway between original SL and entry ---
-      if(!g_cf_track[idx].half_done && profitR >= InpHalfSlTriggerR)
+      if(!wasRunner && g_cf_track[idx].runner)
       {
-         double halfSl = (entry + g_cf_track[idx].orig_sl) * 0.5;
-         if(CF_IsBetterSl(type, halfSl, sl, point))
-         {
-            if(CF_Modify(ticket, halfSl, tp, digits, "1R → half SL (risk cut 50%)"))
-            {
-               g_cf_track[idx].half_done = true;
-               sl = halfSl;
-               lastNote = "1R half SL";
-            }
-         }
-         else
-            g_cf_track[idx].half_done = true;
+         lastNote = "trail ON";
+         CF_Notify(StringFormat(
+            "CRTBias+Trademanager — #%I64u 1 pip before TP: SwingTrail on",
+            ticket));
       }
-
-      // --- 1.5R: break even ---
-      if(!g_cf_track[idx].be_done && profitR >= InpBeTriggerR)
+      else if(!wasBe && g_cf_track[idx].be_done)
       {
-         double be = entry;
-         if(CF_IsBetterSl(type, be, sl, point))
-         {
-            if(CF_Modify(ticket, be, tp, digits, "1.5R break even"))
-            {
-               g_cf_track[idx].be_done = true;
-               sl = be;
-               lastNote = "1.5R BE";
-            }
-         }
-         else
-            g_cf_track[idx].be_done = true;
+         lastNote = "1:1 BE";
+         CF_Notify(StringFormat(
+            "CRTBias+Trademanager — #%I64u 1:1: stop at entry",
+            ticket));
       }
-
-      // --- 2R: lock +0.5R (e.g. risk $100 → ~$50 locked + capital safe) ---
-      if(!g_cf_track[idx].lock05_done && profitR >= InpLock05TriggerR)
-      {
-         double lockSl = (type == POSITION_TYPE_BUY)
-                         ? (entry + InpLock05SlR * risk)
-                         : (entry - InpLock05SlR * risk);
-         if(CF_IsBetterSl(type, lockSl, sl, point))
-         {
-            if(CF_Modify(ticket, lockSl, tp, digits,
-                         StringFormat("2R lock +%.1fR (profit in bag)", InpLock05SlR)))
-            {
-               g_cf_track[idx].lock05_done = true;
-               sl = lockSl;
-               lastNote = "2R → +0.5R";
-               CF_Notify(StringFormat(
-                  "CRTBias+Trademanager — #%I64u 2R: SL locked at +%.1fR",
-                  ticket, InpLock05SlR));
-            }
-         }
-         else
-            g_cf_track[idx].lock05_done = true;
-      }
-
-      // --- 3R: if momentum → remove TP, trail forever ---
-      if(!g_cf_track[idx].trail_checked && profitR >= InpTrailTriggerR)
-      {
-         g_cf_track[idx].trail_checked = true;
-         if(CF_HasStrongMomentum(symbol, type, entry))
-         {
-            double trail = CF_SwingTrailSl(symbol, type, point);
-            double floorSl = (type == POSITION_TYPE_BUY)
-                             ? (entry + InpLock05SlR * risk)
-                             : (entry - InpLock05SlR * risk);
-            double useSl = sl;
-            if(trail > 0.0)
-            {
-               if(type == POSITION_TYPE_BUY && trail < floorSl) trail = floorSl;
-               if(type == POSITION_TYPE_SELL && trail > floorSl) trail = floorSl;
-               if(CF_IsBetterSl(type, trail, sl, point))
-                  useSl = trail;
-            }
-
-            if(CF_Modify(ticket, useSl, 0.0, digits, "3R momentum → trail forever"))
-            {
-               g_cf_track[idx].runner = true;
-               runners++;
-               lastNote = "trail ON";
-               CF_Notify(StringFormat(
-                  "CRTBias+Trademanager — #%I64u 3R momentum → swing trail forever",
-                  ticket));
-            }
-         }
-         else
-            lastNote = "3R no momentum";
-         continue;
-      }
-
-      if(g_cf_track[idx].lock05_done)
-         lastNote = StringFormat("%.2fR (wait 3R)", profitR);
-      else if(g_cf_track[idx].be_done)
-         lastNote = StringFormat("%.2fR (wait 2R)", profitR);
-      else if(g_cf_track[idx].half_done)
-         lastNote = StringFormat("%.2fR (wait 1.5R)", profitR);
+      else if(g_cf_track[idx].runner)
+         lastNote = StringFormat("trail %.2fR", profitR);
       else
          lastNote = StringFormat("%.2fR", profitR);
    }
@@ -481,10 +522,10 @@ void CF_ManagePositions()
    if(InpShowComment)
    {
       Comment(StringFormat(
-         "CRTBias+Trademanager v1.25\n"
-         "1R half-SL | 1.5R BE | 2R lock +%.1fR | 3R mom→%s trail forever\n"
-         "Managed: %d | Runners: %d | %s",
-         InpLock05SlR, EnumToString(InpTrailTF), managed, runners, lastNote));
+         "CRTBias+Trademanager v1.86\n"
+         "1:1 breakeven | TP CRT high/low if 3R+spread | trail 1 pip before TP\n"
+         "Managed: %d | Runners: %d | dayDir=%d | %s",
+         managed, runners, SwingTrailDayDir(), lastNote));
    }
 }
 
@@ -494,11 +535,14 @@ void CF_MTAInit()
    g_cf_trade.SetExpertMagicNumber((int)InpMagic);
    g_cf_trade.SetDeviationInPoints(InpSlippagePoints);
    g_cf_trade.SetTypeFillingBySymbol(_Symbol);
-   Print("CRTBias+Trademanager — trade manager | any-pair | no auto-entry");
+   SwingTrailInit(PERIOD_M2, 2, 150);
+   SwingTrailSetDayDir(0); // CRTBias OnTick sets from live CRT bias
+   Print("CRTBias+Trademanager — 1:1 breakeven | TP CRT high/low if 3R+spread | trail 1 pip before TP");
 }
 
 void CF_MTADeinit()
 {
+   SwingTrailDeinit();
    g_cf_track_count = 0;
 }
 

@@ -18,6 +18,7 @@ struct SCRTScanHit
    double         sweeperLow;  // confirmation candle low wick
    double         crtHigh;     // target for BUY / kill for SELL
    double         crtLow;      // target for SELL / kill for BUY
+   double         edge;        // resistance under the high, or support over the low
 };
 
 string CRT_TrimToken(string s)
@@ -27,19 +28,106 @@ string CRT_TrimToken(string s)
    return(s);
 }
 
-// Broker suffix from chart symbol (e.g. EURUSD.r → ".r", EURUSDm → "m")
+// Cached once per terminal session — chart can be USOILm / UK100m / EURUSD.r / etc.
+string g_crt_acct_suffix = "";
+bool   g_crt_acct_suffix_ready = false;
+
+// Probe common broker endings against a known major (does NOT depend on chart name length).
+string CRT_ProbeCommonSuffixes(const string baseName)
+{
+   // Order: Exness micro/cent first, then dotted variants used by other brokers.
+   const string cands[] = {"m", "c", ".m", ".c", ".r", ".pro", ".i", ".a", ".b",
+                           "micro", "Micro", ".raw", ".ecn", ".s"};
+   for(int i = 0; i < ArraySize(cands); i++)
+   {
+      const string tryName = baseName + cands[i];
+      if(SymbolInfoInteger(tryName, SYMBOL_EXIST) || SymbolSelect(tryName, true))
+         return(cands[i]);
+   }
+   return("");
+}
+
+// Market Watch: suffix of first symbol that is baseName + broker ending (not EURUSDJPY).
+string CRT_FindMwPrefixed(const string baseName)
+{
+   if(baseName == "")
+      return("");
+   const int n = SymbolsTotal(false);
+   const int bl = StringLen(baseName);
+   for(int i = 0; i < n; i++)
+   {
+      const string sym = SymbolName(i, false);
+      if(StringLen(sym) <= bl)
+         continue;
+      if(StringFind(sym, baseName) != 0)
+         continue;
+      const string rest = StringSubstr(sym, bl);
+      if(rest == "")
+         continue;
+      // Accept broker endings only — reject glued pairs (EURUSD + JPY).
+      const ushort ch0 = StringGetCharacter(rest, 0);
+      const bool ok =
+         (rest == "m" || rest == "c") ||
+         (ch0 == '.') ||
+         (StringFind(rest, "micro") == 0 || StringFind(rest, "Micro") == 0) ||
+         (StringFind(rest, "raw") == 0 || StringFind(rest, "ecn") == 0 ||
+          StringFind(rest, "pro") == 0);
+      if(ok)
+         return(rest);
+   }
+   return("");
+}
+
+// Broker suffix for this account. Never trust chart length alone (USOILm is len 6).
+string CRT_DetectAccountSuffix()
+{
+   if(g_crt_acct_suffix_ready)
+      return(g_crt_acct_suffix);
+
+   string suf = "";
+
+   // 1) Chart symbol — trailing m/c even when total length <= 6 (USOILm, UK100m).
+   {
+      const string s = _Symbol;
+      const int n = StringLen(s);
+      if(n >= 2)
+      {
+         const string last = StringSubstr(s, n - 1, 1);
+         if(last == "m" || last == "c")
+            suf = last;
+         else if(n > 6)
+         {
+            const string head6 = StringSubstr(s, 0, 6);
+            if(SymbolSelect(head6, true) || SymbolInfoInteger(head6, SYMBOL_EXIST))
+               suf = StringSubstr(s, 6);
+            else if(StringFind(s, ".") >= 0)
+               suf = StringSubstr(s, StringFind(s, "."));
+         }
+      }
+   }
+
+   // 2) Probe EURUSD / XAUUSD with common suffixes (works even on oil/index charts).
+   if(suf == "")
+      suf = CRT_ProbeCommonSuffixes("EURUSD");
+   if(suf == "")
+      suf = CRT_ProbeCommonSuffixes("XAUUSD");
+
+   // 3) Market Watch scan for EURUSD*
+   if(suf == "")
+      suf = CRT_FindMwPrefixed("EURUSD");
+
+   g_crt_acct_suffix = suf;
+   g_crt_acct_suffix_ready = true;
+   if(suf != "")
+      PrintFormat("CRT account suffix detected: \"%s\" (chart=%s)", suf, _Symbol);
+   else
+      PrintFormat("CRT account suffix: none (bare names) | chart=%s", _Symbol);
+   return(suf);
+}
+
 string CRT_ChartSymbolSuffix()
 {
-   const string s = _Symbol;
-   const int n = StringLen(s);
-   if(n <= 6)
-      return("");
-
-   const string head6 = StringSubstr(s, 0, 6);
-   if(SymbolSelect(head6, true))
-      return(StringSubstr(s, 6));
-
-   return(StringSubstr(s, 6));
+   return(CRT_DetectAccountSuffix());
 }
 
 bool CRT_SymbolReady(const string symbol, const ENUM_TIMEFRAMES tf)
@@ -91,8 +179,9 @@ string CRT_AliasForToken(const string token)
       return("USOIL");
    if(t == "UKOIL" || t == "BRENT" || t == "XBRUSD")
       return("UKOIL");
-   if(t == "GER40" || t == "GER30" || t == "DAX")
-      return("DE40");
+   // Exness: DE30 exists; DE40 usually does not.
+   if(t == "GER40" || t == "GER30" || t == "DAX" || t == "DE40")
+      return("DE30");
    if(t == "DJ30" || t == "DOW")
       return("US30");
    if(t == "SPX500" || t == "SP500")
@@ -107,12 +196,33 @@ string CRT_TryResolveOne(const string name)
    if(CRT_SymbolExists(name))
       return(name);
 
-   const string suf = CRT_ChartSymbolSuffix();
+   // Primary: cached account suffix (chart + EURUSD probe + Market Watch).
+   const string suf = CRT_DetectAccountSuffix();
    if(suf != "")
    {
       const string withSuf = name + suf;
       if(CRT_SymbolExists(withSuf))
          return(withSuf);
+   }
+
+   // Secondary: try common endings even if detect missed (new broker naming).
+   const string cands[] = {"m", "c", ".m", ".c", ".r", ".pro", ".i"};
+   for(int i = 0; i < ArraySize(cands); i++)
+   {
+      if(suf != "" && cands[i] == suf)
+         continue;
+      const string withSuf = name + cands[i];
+      if(CRT_SymbolExists(withSuf))
+         return(withSuf);
+   }
+
+   // Last resort: Market Watch symbol that starts with this token.
+   const string mwSuf = CRT_FindMwPrefixed(name);
+   if(mwSuf != "")
+   {
+      const string withMw = name + mwSuf;
+      if(CRT_SymbolExists(withMw))
+         return(withMw);
    }
    return("");
 }
@@ -230,7 +340,13 @@ int CRT_BuildWatchList(const bool useBuiltIn, const string extraPairs, string &s
                (useBuiltIn ? "YES" : "NO"),
                StringLen(extraPairs),
                StringLen(list));
-   return(CRT_ParsePairList(list, symbols));
+   // Force fresh suffix detect each rebuild (chart may have changed).
+   g_crt_acct_suffix_ready = false;
+   const int n = CRT_ParsePairList(list, symbols);
+   if(n <= 0)
+      Print("CRT ERROR: watch list resolved 0 symbols — suffix/broker mismatch. "
+            "Check Market Watch names or InpExtraPairs with exact broker symbols.");
+   return(n);
 }
 
 void CRT_ApplyTolerancesForSymbol(SCRTEngineConfig &cfg,
@@ -245,7 +361,48 @@ void CRT_ApplyTolerancesForSymbol(SCRTEngineConfig &cfg,
    cfg.keyLevelTolerancePrice = (double)keyPts * pt;
 }
 
-// Run CRT on each pair; keep ONLY live confirmed Buy/Sell (no NONE).
+// Append one live CRT. False means the chart period changed.
+bool CRT_ScanAppend(const string sym,
+                    SCRTEngineConfig &cfg,
+                    const int sweepPts,
+                    const int keyPts,
+                    SCRTScanHit &hits[])
+{
+   const ENUM_TIMEFRAMES tf = cfg.tf;
+   if((ENUM_TIMEFRAMES)Period() != tf)
+      return(false);
+   if(!CRT_SymbolReady(sym, tf))
+      return(true);
+
+   CRT_ApplyTolerancesForSymbol(cfg, sym, sweepPts, keyPts);
+
+   SCRTResult r;
+   CRT_RunEngine(sym, cfg, r);
+   if(r.status != STATUS_CONFIRMED)
+      return(true);
+   if(r.bias != CRT_BULLISH && r.bias != CRT_BEARISH)
+      return(true);
+
+   const int h = ArraySize(hits);
+   ArrayResize(hits, h + 1);
+   hits[h].symbol      = sym;
+   hits[h].bias        = r.bias;
+   hits[h].sweeperHigh = r.confirmationHigh;
+   hits[h].sweeperLow  = r.confirmationLow;
+   hits[h].crtHigh     = r.crtHigh;
+   hits[h].crtLow      = r.crtLow;
+   hits[h].edge        = CRT_NearTargetEdge(r.bias, r.rangeOpen, r.rangeClose,
+                                            r.confirmationOpen, r.confirmationClose,
+                                            r.crtHigh, r.crtLow);
+   return(true);
+}
+
+// Paint the period before the pair scan, so a timeframe switch is visible at once.
+void CRT_ShowScannerPeriod(const ENUM_TIMEFRAMES tf)
+{
+   Comment("CRT SCANNER | " + EnumToString(tf) + "\nUpdating...\n");
+   ChartRedraw(0);
+}
 int CRT_ScanPairs(string &symbols[],
                   SCRTEngineConfig &cfg,
                   const int sweepPts,
@@ -254,32 +411,14 @@ int CRT_ScanPairs(string &symbols[],
 {
    ArrayResize(hits, 0);
    const int n = ArraySize(symbols);
-   const ENUM_TIMEFRAMES tf = cfg.tf;
 
    for(int i = 0; i < n; i++)
    {
-      const string sym = symbols[i];
-      if(!CRT_SymbolReady(sym, tf))
-         continue;
-
-      CRT_ApplyTolerancesForSymbol(cfg, sym, sweepPts, keyPts);
-
-      SCRTResult r;
-      CRT_RunEngine(sym, cfg, r);
-
-      if(r.status != STATUS_CONFIRMED)
-         continue;
-      if(r.bias != CRT_BULLISH && r.bias != CRT_BEARISH)
-         continue;
-
-      const int h = ArraySize(hits);
-      ArrayResize(hits, h + 1);
-      hits[h].symbol      = sym;
-      hits[h].bias        = r.bias;
-      hits[h].sweeperHigh = r.confirmationHigh;
-      hits[h].sweeperLow  = r.confirmationLow;
-      hits[h].crtHigh     = r.crtHigh;
-      hits[h].crtLow      = r.crtLow;
+      if(!CRT_ScanAppend(symbols[i], cfg, sweepPts, keyPts, hits))
+      {
+         ArrayResize(hits, 0);
+         return(0);
+      }
    }
    return(ArraySize(hits));
 }
@@ -334,6 +473,51 @@ bool CRT_TargetTouchedNow(const string symbol,
    return(CRT_IsSweepLow(l0, crtLow, sweepTol));
 }
 
+// 50% of CRT H–L toward the target (forming bar counts). Buy=high side, sell=low.
+bool CRT_NinetyTouchedNow(const string symbol,
+                          const ENUM_TIMEFRAMES tf,
+                          const ENUM_CRT_BIAS bias,
+                          const double crtHigh,
+                          const double crtLow,
+                          const double sweepTol)
+{
+   const double span = crtHigh - crtLow;
+   if(span <= 0.0)
+      return(false);
+   if(bias != CRT_BULLISH && bias != CRT_BEARISH)
+      return(false);
+
+   const double h0 = iHigh(symbol, tf, 0);
+   const double l0 = iLow(symbol, tf, 0);
+   if(h0 <= 0.0 || l0 <= 0.0)
+      return(false);
+
+   if(bias == CRT_BULLISH)
+      return(CRT_IsSweepHigh(h0, crtLow + span * 0.50, sweepTol));
+   return(CRT_IsSweepLow(l0, crtHigh - span * 0.50, sweepTol));
+}
+
+bool CRT_EdgeTouchedNow(const string symbol,
+                        const ENUM_TIMEFRAMES tf,
+                        const ENUM_CRT_BIAS bias,
+                        const double edge,
+                        const double sweepTol)
+{
+   if(edge <= 0.0)
+      return(false);
+   if(bias != CRT_BULLISH && bias != CRT_BEARISH)
+      return(false);
+
+   const double h0 = iHigh(symbol, tf, 0);
+   const double l0 = iLow(symbol, tf, 0);
+   if(h0 <= 0.0 || l0 <= 0.0)
+      return(false);
+
+   if(bias == CRT_BULLISH)
+      return(CRT_IsSweepHigh(h0, edge, sweepTol));
+   return(CRT_IsSweepLow(l0, edge, sweepTol));
+}
+
 bool CRT_BiasTouchClearedNow(const string symbol,
                              const ENUM_TIMEFRAMES tf,
                              const ENUM_CRT_BIAS bias,
@@ -341,8 +525,10 @@ bool CRT_BiasTouchClearedNow(const string symbol,
                              const double sweeperLow,
                              const double crtHigh,
                              const double crtLow,
+                             const double edge,
                              const double sweepTol)
 {
+   // TP Hit (full target) or SL (sweeper retouch) only — not mid, not edge
    return(CRT_SweeperWickRetouchedNow(symbol, tf, bias, sweeperHigh, sweeperLow, sweepTol) ||
           CRT_TargetTouchedNow(symbol, tf, bias, crtHigh, crtLow, sweepTol));
 }

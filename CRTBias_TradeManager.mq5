@@ -3,7 +3,7 @@
 //+------------------------------------------------------------------+
 #property copyright "CRTBias+Trademanager"
 #property link      ""
-#property version   "1.45"
+#property version   "3.07"
 #property description "CRTBias+Trademanager — CRT bias + manual trade manager"
 
 #include "Include/CRT_Types.mqh"
@@ -20,6 +20,16 @@
 #include "Include/CRT_PendingCancel.mqh"
 #include "Include/CRT_Alerts.mqh"
 
+input group "=== EA Risk (Initial Deposit — strict) ==="
+// Manual reference ONLY. Never auto from balance/equity/profit/loss.
+input double InpInitialDeposit = 1000.0; // InitialDeposit ($) — change manually to update risk
+
+#include "Include/CRT_Risk.mqh"
+#include "Include/CRT_TurtleBiasWire.mqh"
+
+input group "=== Turtle Bias (copy) ==="
+input ENUM_TURTLE_BIAS_TF InpTurtleBiasTf = TURTLE_BIAS_TF_WEEKLY; // Bias TF (Weekly / Monthly / Daily)
+
 input group "=== Pair list (scanner) ==="
 // MT5 truncates input strings at 255 chars — full list is built-in (code), not here.
 input bool   InpUseBuiltInWatch = true;  // majors/minors + metals + indices + BTC/ETH/oils
@@ -27,13 +37,13 @@ input string InpExtraPairs      = "";    // optional extras only (keep short)
 
 input group "=== Key Level Detectors ==="
 input bool EnableFVG               = true;
-input bool EnableOrderBlock        = true;
-input bool EnableBreakerBlock      = true;
+input bool EnableOrderBlock        = false; // stub detector — leave off (speed)
+input bool EnableBreakerBlock      = false; // stub detector — leave off (speed)
 input bool EnableSupportResistance = true;
 input bool EnableOpenClose         = true;
-input bool EnableAllTimeHigh       = true;
+input bool EnableAllTimeHigh       = false; // full-history ATH — heavy; off by default
 input int  SR_SwingStrength        = 2;
-input int  KeyLevelScanBars        = 300;
+input int  KeyLevelScanBars        = 150;   // was 300 — lighter chart/TF refresh
 input bool RequireKeyBeyondExtreme = true; // key must sit fully OUTSIDE CRT range
 
 input group "=== CRT High / Low lines (chart symbol only) ==="
@@ -43,6 +53,55 @@ input color InpCRTHighColor   = clrDodgerBlue;
 input color InpCRTLowColor    = clrOrangeRed;
 input int   InpCRTLineWidth   = 2;
 input int   InpCRTLineExtendBars = 8;
+
+// 12:00 AM Central CLOCK arms monitor; Turtle Setup Line = Pine port on setup TF.
+enum ENUM_CRT_SETUP_LINE_TF
+{
+   SETUP_LINE_H1  = PERIOD_H1,  // 1 Hour
+   SETUP_LINE_H3  = PERIOD_H3,  // 3 Hours
+   SETUP_LINE_H4  = PERIOD_H4,  // 4 Hours (default)
+   SETUP_LINE_H6  = PERIOD_H6,  // 6 Hours
+   SETUP_LINE_H8  = PERIOD_H8,  // 8 Hours
+   SETUP_LINE_H12 = PERIOD_H12, // 12 Hours
+   SETUP_LINE_D1  = PERIOD_D1,  // Daily
+   SETUP_LINE_W1  = PERIOD_W1   // Weekly
+};
+
+input group "=== Turtle Setup Line (12 AM Central) ==="
+input bool                   InpSetupLineEnable   = false;         // Draw Turtle Setup Line (off)
+input ENUM_CRT_SETUP_LINE_TF InpSetupLineTf       = SETUP_LINE_H4; // TF (first Chicago-day bar)
+input int                    InpSetupLineLookback = 2;             // Days on chart (1=today, 2=+yesterday)
+input color                  InpSetupLineColor    = clrAqua;       // Line color
+input int                    InpSetupLineWidth    = 1;             // Line width (Pine default 1)
+input int                    InpSetupLineBars     = 20;            // (kept) unused by Turtle line
+input bool                   InpSetupLineLabel    = true;          // Show "Turtle Setup" name (no price)
+// 12AM Central clock → arm/scan. Line: day-open high, then lowest high above price.
+
+input group "=== Quarterly TOs [Dango-style] ==="
+input bool  InpQtoEnable         = true;   // Draw True Opens
+input bool  InpQtoShowAll        = false;  // Show All Lines (history); off = latest only
+input bool  InpQtoShowYear       = false;  // True Yearly Open
+input bool  InpQtoShowMonth      = true;   // True Monthly Open
+input bool  InpQtoShowWeek       = true;   // True Weekly Open
+input bool  InpQtoShowDay        = false;  // True Daily Open
+input bool  InpQtoShowLondon     = false;  // True London Open
+input bool  InpQtoShowNyAm       = false;  // True NY AM Open
+input bool  InpQtoShowNyPm       = false;  // True NY PM Open
+input int   InpQtoLookbackDays   = 90;     // History window when Show All is on
+input int   InpQtoMaxDaily       = 12;     // Max daily stubs if Show All on
+input int   InpQtoWidth          = 2;      // Line Width
+input int   InpQtoLineBars       = 20;     // Custom Line Length (bars)
+input bool  InpQtoShowLabels     = true;   // Show Labels
+input int   InpQtoUtcOffsetHours = -5;     // Time Zone hours (Dango UTC-5)
+input color InpQtoClrYear        = clrGray;
+input color InpQtoClrMonth       = clrPurple;     // monthly (purple)
+input color InpQtoClrWeek        = clrDodgerBlue; // weekly (blue)
+input color InpQtoClrDay         = clrDarkOrange; // orange
+input color InpQtoClrLondon      = clrGold;
+input color InpQtoClrNyAm        = clrGold;
+input color InpQtoClrNyPm        = clrGold;
+
+#include "Include/CRT_TrueOpens.mqh"
 
 input group "=== Tolerances (default 0) ==="
 input int SweepTolerancePoints    = 0;
@@ -54,125 +113,36 @@ input int MaxCRTAgeCandles = 0; // 0 = unlimited
 input group "=== Debug ==="
 input bool EnableDebug = false;
 
-SCRTResult       g_crt;
-datetime         g_lastCRTBar = 0;
-SCRTEngineConfig g_cfg;
-ENUM_TIMEFRAMES  g_lastTf = PERIOD_CURRENT;
+input group "=== Take trade ==="
+input bool InpTakeTrades = false; // true = take the CISD entry, false = do not take
 
-string           g_watch[];
-SCRTScanHit      g_hits[];
+input group "=== CRT sheet ==="
+input bool   InpCrtSheetEnable = true; // Log a live entry tag on the CRT page
+input string InpCrtSheetUrl    =
+   "https://script.google.com/macros/s/AKfycbzg3oC8ULmNnnGx2DVeaZJ7tJVOVfO-idog2zY7YsT0B3foxqmWQWme0OATddATwwSm/exec";
 
-void CRT_LoadConfigBase()
-{
-   g_cfg.tf                      = (ENUM_TIMEFRAMES)Period();
-   g_cfg.maxBarsScan             = MathMax(50, KeyLevelScanBars);
-   g_cfg.maxCRTAgeCandles        = MathMax(0, MaxCRTAgeCandles);
-   g_cfg.srSwingStrength         = MathMax(1, SR_SwingStrength);
-   g_cfg.enableFVG               = EnableFVG;
-   g_cfg.enableOrderBlock        = EnableOrderBlock;
-   g_cfg.enableBreaker           = EnableBreakerBlock;
-   g_cfg.enableSR                = EnableSupportResistance;
-   g_cfg.enableOC                = EnableOpenClose;
-   g_cfg.enableATH               = EnableAllTimeHigh;
-   g_cfg.requireKeyBeyondExtreme = RequireKeyBeyondExtreme;
-   g_cfg.enableDebug             = EnableDebug;
-   CRT_ApplyTolerancesForSymbol(g_cfg, _Symbol, SweepTolerancePoints, KeyLevelTolerancePoints);
-}
+#include "Include/CRT_Objects.mqh"
 
-void CRT_Refresh()
-{
-   CRT_LoadConfigBase();
-
-   CRT_RunEngine(_Symbol, g_cfg, g_crt);
-   CRT_LinesUpdate(g_crt, g_cfg.tf, InpCRTLinesEnable, InpCRTHighColor, InpCRTLowColor,
-                   InpCRTLineWidth, InpCRTLineExtendBars);
-
-   CRT_ScanPairs(g_watch, g_cfg, SweepTolerancePoints, KeyLevelTolerancePoints, g_hits);
-   CRT_SortHits(g_hits);
-
-   CRT_DashboardUpdate(g_crt, g_cfg.tf, ArraySize(g_watch), g_hits,
-                       InpCRTPriceLabels, InpCRTHighColor, InpCRTLowColor);
-
-   // Pendings: judged by highest-TF CRT bias for that pair (D1 > H12 > H4 …)
-   CRT_SyncPendingsWithBias(g_cfg, SweepTolerancePoints, KeyLevelTolerancePoints);
-
-   if(EnableDebug)
-   {
-      CRT_LogResult(true, g_crt);
-      Print("CRT scanner hits=", ArraySize(g_hits), " / watched=", ArraySize(g_watch));
-   }
-}
-
-// Chart TF follow — must not wait for a tick (weekend / quiet symbols looked "stuck").
-bool CRT_SyncChartTimeframe()
-{
-   const ENUM_TIMEFRAMES tf = (ENUM_TIMEFRAMES)Period();
-   if(tf == g_lastTf)
-      return(false);
-
-   g_lastTf = tf;
-   g_lastCRTBar = 0;
-   CRT_LinesDelete();
-   CRT_Refresh();
-   g_lastCRTBar = iTime(_Symbol, tf, 1);
-   return(true);
-}
+CCRTApp g_crtApp;
 
 int OnInit()
 {
-   Print("CRTBias+Trademanager v1.45 | alerts H4+ | TM=", (InpMTAEnable ? "ON" : "OFF"));
-
-   ArrayResize(g_watch, 0);
-   ArrayResize(g_hits, 0);
-   const int n = CRT_BuildWatchList(InpUseBuiltInWatch, InpExtraPairs, g_watch);
-   PrintFormat("Pair list resolved: %d symbol(s)", n);
-
-   CF_MTAInit();
-   CF_BallInit();
-
-   CRT_ResultClear(g_crt);
-   CRT_LinesDelete();
-   CRT_Refresh();
-
-   CRT_AlertInit(g_watch, g_cfg, SweepTolerancePoints, KeyLevelTolerancePoints);
-   CRT_BarCountdownUpdate();
-
-   // Ball uses ms timer; if ball is off, keep a 1s timer for TF sync + countdown + alerts
-   if(!InpBallEnable)
-      EventSetTimer(1);
-
-   g_lastTf = (ENUM_TIMEFRAMES)Period();
-   g_lastCRTBar = iTime(_Symbol, g_lastTf, 1);
-
-   PrintFormat("Ready | TF=%s | chart=%s | hits=%d",
-               EnumToString(g_lastTf),
-               CRT_BiasToString(g_crt.bias),
-               ArraySize(g_hits));
-   return(INIT_SUCCEEDED);
+   // Clear stuck CISD arrows/lines from a prior attach that failed to wipe.
+   CRT_WipeEverythingOnRemove();
+   return(g_crtApp.OnInit());
 }
 
 void OnDeinit(const int reason)
 {
-   CRT_BarCountdownDelete();
-   CRT_AlertDeinit();
-   CF_BallDeinit();
-   CF_MTADeinit();
-   CRT_LinesDelete();
-   CRT_DashboardClear();
+   // Wipe CISD arrows FIRST — before any other deinit can skip/fail.
+   CRT_WipeEverythingOnRemove();
+   g_crtApp.OnDeinit(reason);
+   CRT_WipeEverythingOnRemove(); // second pass after nested cleanup
 }
 
 void OnTimer()
 {
-   // Follow chart TF even when no ticks arrive
-   if(CRT_SyncChartTimeframe())
-   {
-      CRT_BarCountdownUpdate();
-      return;
-   }
-
-   CF_BallOnTimer();
-   CRT_BarCountdownOnTimer();
-   CRT_AlertOnTimer(g_watch, g_cfg, SweepTolerancePoints, KeyLevelTolerancePoints);
+   g_crtApp.OnTimer();
 }
 
 void OnChartEvent(const int id,
@@ -180,65 +150,10 @@ void OnChartEvent(const int id,
                   const double &dparam,
                   const string &sparam)
 {
-   if(id == CHARTEVENT_CHART_CHANGE)
-   {
-      CRT_SyncChartTimeframe();
-      CRT_BarCountdownUpdate();
-   }
+   g_crtApp.OnChartEvent(id, lparam, dparam, sparam);
 }
 
 void OnTick()
 {
-   // Trade manager first — independent of CRT refresh cadence
-   CF_ManagePositions();
-
-   // Pending align must not wait only for this chart's new bar (higher TF can die sooner)
-   if(InpCancelPendingOnBiasLoss && InpMTAEnable && OrdersTotal() > 0)
-   {
-      SCRTEngineConfig cfgPend = g_cfg;
-      cfgPend.enableDebug = false;
-      CRT_SyncPendingsWithBias(cfgPend, SweepTolerancePoints, KeyLevelTolerancePoints);
-   }
-
-   if(CRT_SyncChartTimeframe())
-      return;
-
-   const ENUM_TIMEFRAMES tf = g_lastTf;
-
-   // Immediate clear: sweeper wick OR target touched (no close needed)
-   bool touchKill = false;
-   CRT_ApplyTolerancesForSymbol(g_cfg, _Symbol, SweepTolerancePoints, KeyLevelTolerancePoints);
-   if(g_crt.status == STATUS_CONFIRMED &&
-      CRT_BiasTouchClearedNow(_Symbol, tf, g_crt.bias,
-                              g_crt.confirmationHigh, g_crt.confirmationLow,
-                              g_crt.crtHigh, g_crt.crtLow,
-                              g_cfg.sweepTolerancePrice))
-      touchKill = true;
-
-   if(!touchKill)
-   {
-      for(int i = 0; i < ArraySize(g_hits); i++)
-      {
-         double pt = SymbolInfoDouble(g_hits[i].symbol, SYMBOL_POINT);
-         if(pt <= 0.0) pt = _Point;
-         const double tol = (double)SweepTolerancePoints * pt;
-         if(CRT_BiasTouchClearedNow(g_hits[i].symbol, tf, g_hits[i].bias,
-                                    g_hits[i].sweeperHigh, g_hits[i].sweeperLow,
-                                    g_hits[i].crtHigh, g_hits[i].crtLow, tol))
-         {
-            touchKill = true;
-            break;
-         }
-      }
-   }
-
-   const datetime closedBar = iTime(_Symbol, tf, 1);
-   const bool newBar = (closedBar != 0 && closedBar != g_lastCRTBar);
-
-   if(touchKill || newBar)
-   {
-      if(newBar)
-         g_lastCRTBar = closedBar;
-      CRT_Refresh();
-   }
+   g_crtApp.OnTick();
 }

@@ -48,6 +48,8 @@ void CRT_FillConfirmed(SCRTResult &out,
    out.rangeTime = range.time;
    out.crtHigh = range.rangeHigh;
    out.crtLow = range.rangeLow;
+   out.rangeOpen = range.rangeOpen;
+   out.rangeClose = range.rangeClose;
    out.rangeBodyHigh = range.rangeBodyHigh;
    out.rangeBodyLow = range.rangeBodyLow;
    out.keyType = kl.type;
@@ -79,6 +81,8 @@ bool CRT_EvaluateCandidate(const string symbol,
    out.rangeTime = range.time;
    out.crtHigh = range.rangeHigh;   // immutable for this candidate
    out.crtLow = range.rangeLow;
+   out.rangeOpen = range.rangeOpen;
+   out.rangeClose = range.rangeClose;
    out.rangeBodyHigh = range.rangeBodyHigh;
    out.rangeBodyLow = range.rangeBodyLow;
    out.state = STATE_RANGE_FOUND;
@@ -128,46 +132,71 @@ bool CRT_EvaluateCandidate(const string symbol,
       string priLog = "";
 
       // §24: try same-candle confirmation FIRST (this candle is not "intervening")
+      // B rules (confirm class only): key tap + close inside A + NOT traded 60% into A.
       if(!bearishDead && isHighSweep)
       {
-         const bool tap = CRT_SelectKeyLevelForSweep(
-            symbol, cfg.tf,
-            keys, KEY_SIDE_BEARISH, t, h, l,
-            range.rangeHigh, range.rangeLow,
-            cfg.keyLevelTolerancePrice, cfg.requireKeyBeyondExtreme,
-            klBear, priLog);
-         const bool bodyOk = CRT_BearishBodyCloseValid(c, range.rangeBodyHigh);
-         if(tap)
+         // Thorough: if this sweeper already traded 60% of A, sell bias is invalid.
+         if(CRT_BearishBTradedPast60OfA(l, range.rangeHigh, range.rangeLow))
          {
-            out.state = STATE_SWEEP_AND_KEY_LEVEL_FOUND;
-            if(priLog != "")
-               CRT_Log(cfg.enableDebug, priLog);
+            bearishDead = true;
+            CRT_Log(cfg.enableDebug,
+                    "BEARISH B INVALID | traded to/through 60% of A before close | Low=" +
+                    DoubleToString(l, _Digits) + " 60%=" +
+                    DoubleToString(CRT_Bearish60OfA(range.rangeHigh, range.rangeLow), _Digits));
          }
-         if(tap && bodyOk)
-            bearishOk = true;
-         else if(!tap)
-            CRT_Log(cfg.enableDebug, "CRT NOT CONFIRMED — no valid bearish key level before sweep (beyond CRT high).");
+         else
+         {
+            const bool tap = CRT_SelectKeyLevelForSweep(
+               symbol, cfg.tf,
+               keys, KEY_SIDE_BEARISH, t, h, l,
+               range.rangeHigh, range.rangeLow,
+               cfg.keyLevelTolerancePrice, cfg.requireKeyBeyondExtreme,
+               klBear, priLog);
+            const bool closeOk = CRT_BearishBodyCloseValid(c, range.rangeHigh, range.rangeLow);
+            if(tap)
+            {
+               out.state = STATE_SWEEP_AND_KEY_LEVEL_FOUND;
+               if(priLog != "")
+                  CRT_Log(cfg.enableDebug, priLog);
+            }
+            if(tap && closeOk)
+               bearishOk = true;
+            else if(!tap)
+               CRT_Log(cfg.enableDebug, "CRT NOT CONFIRMED — no valid bearish key level before sweep (beyond CRT high).");
+         }
       }
 
       if(!bullishDead && isLowSweep)
       {
-         const bool tap = CRT_SelectKeyLevelForSweep(
-            symbol, cfg.tf,
-            keys, KEY_SIDE_BULLISH, t, h, l,
-            range.rangeHigh, range.rangeLow,
-            cfg.keyLevelTolerancePrice, cfg.requireKeyBeyondExtreme,
-            klBull, priLog);
-         const bool bodyOk = CRT_BullishBodyCloseValid(c, range.rangeBodyLow);
-         if(tap)
+         // Thorough: if this sweeper already traded 60% of A, buy bias is invalid.
+         if(CRT_BullishBTradedPast60OfA(h, range.rangeHigh, range.rangeLow))
          {
-            out.state = STATE_SWEEP_AND_KEY_LEVEL_FOUND;
-            if(priLog != "")
-               CRT_Log(cfg.enableDebug, priLog);
+            bullishDead = true;
+            CRT_Log(cfg.enableDebug,
+                    "BULLISH B INVALID | traded to/through 60% of A before close | High=" +
+                    DoubleToString(h, _Digits) + " 60%=" +
+                    DoubleToString(CRT_Bullish60OfA(range.rangeHigh, range.rangeLow), _Digits));
          }
-         if(tap && bodyOk)
-            bullishOk = true;
-         else if(!tap)
-            CRT_Log(cfg.enableDebug, "CRT NOT CONFIRMED — no valid bullish key level before sweep (beyond CRT low).");
+         else
+         {
+            const bool tap = CRT_SelectKeyLevelForSweep(
+               symbol, cfg.tf,
+               keys, KEY_SIDE_BULLISH, t, h, l,
+               range.rangeHigh, range.rangeLow,
+               cfg.keyLevelTolerancePrice, cfg.requireKeyBeyondExtreme,
+               klBull, priLog);
+            const bool closeOk = CRT_BullishBodyCloseValid(c, range.rangeHigh, range.rangeLow);
+            if(tap)
+            {
+               out.state = STATE_SWEEP_AND_KEY_LEVEL_FOUND;
+               if(priLog != "")
+                  CRT_Log(cfg.enableDebug, priLog);
+            }
+            if(tap && closeOk)
+               bullishOk = true;
+            else if(!tap)
+               CRT_Log(cfg.enableDebug, "CRT NOT CONFIRMED — no valid bullish key level before sweep (beyond CRT low).");
+         }
       }
 
       // If this candle confirms, do NOT treat its close as intervening invalidation
@@ -177,29 +206,30 @@ bool CRT_EvaluateCandidate(const string symbol,
       }
       else
       {
-         // §18 intervening invalidation — only when this candle did not confirm
-         if(!bearishDead && CRT_BearishInvalidatedByClose(c, range.rangeBodyHigh))
+         // Intervening: WICK through original A is OK. Only CLOSE beyond A kills.
+         // Close below CRT Low → bullish dead. Close above CRT High → bearish dead.
+         if(!bearishDead && CRT_BearishInvalidatedByClose(c, range.rangeHigh))
          {
             bearishDead = true;
             CRT_Log(cfg.enableDebug,
-                    "BEARISH CANDIDATE INVALIDATED | Close > RangeBodyHigh | Close=" +
-                    DoubleToString(c, _Digits) + " BodyHigh=" +
-                    DoubleToString(range.rangeBodyHigh, _Digits));
+                    "BEARISH CANDIDATE INVALIDATED | Close > CRT High (beyond A) | Close=" +
+                    DoubleToString(c, _Digits) + " CRT High=" +
+                    DoubleToString(range.rangeHigh, _Digits));
          }
-         if(!bullishDead && CRT_BullishInvalidatedByClose(c, range.rangeBodyLow))
+         if(!bullishDead && CRT_BullishInvalidatedByClose(c, range.rangeLow))
          {
             bullishDead = true;
             CRT_Log(cfg.enableDebug,
-                    "BULLISH CANDIDATE INVALIDATED | Close < RangeBodyLow | Close=" +
-                    DoubleToString(c, _Digits) + " BodyLow=" +
-                    DoubleToString(range.rangeBodyLow, _Digits));
+                    "BULLISH CANDIDATE INVALIDATED | Close < CRT Low (beyond A) | Close=" +
+                    DoubleToString(c, _Digits) + " CRT Low=" +
+                    DoubleToString(range.rangeLow, _Digits));
          }
       }
 
       if(isHighSweep) sweptHigh = true;
       if(isLowSweep)  sweptLow  = true;
 
-      // §26 conflict before ambiguous
+      // Same candle satisfies both sides → conflict only.
       if(bearishOk && bullishOk)
       {
          out.bias = CRT_NONE;
@@ -212,16 +242,10 @@ bool CRT_EvaluateCandidate(const string symbol,
          return(false);
       }
 
-      // Strict: both extremes swept ⇒ AMBIGUOUS (never confirm this candidate)
-      if((bearishOk || bullishOk) && sweptHigh && sweptLow)
-      {
-         out.bias = CRT_NONE;
-         out.status = STATUS_AMBIGUOUS;
-         out.state = STATE_AMBIGUOUS;
-         out.reason = "Both CRT_HIGH and CRT_LOW swept before unambiguous confirmation.";
-         CRT_Log(cfg.enableDebug, out.reason);
-         return(false);
-      }
+      // Multi-candle CRT: later bars may WICK through original A. A stays the source.
+      // Only CLOSE beyond A kills a side. Do NOT ambiguous-kill just because both
+      // extremes were wicked — that was rejecting valid B (e.g. USDJPY D1).
+      // Valid B: key tap + close back INSIDE original A.
 
       if(bearishOk)
       {
@@ -234,17 +258,6 @@ bool CRT_EvaluateCandidate(const string symbol,
          CRT_FillConfirmed(out, CRT_BULLISH, range, cfg.tf, SWEEP_LOW, klBull, o, h, l, c, t);
          CRT_Log(cfg.enableDebug, "BULLISH CRT CONFIRMED");
          return(true);
-      }
-
-      // §25 both sides swept with no confirmation
-      if(sweptHigh && sweptLow)
-      {
-         out.bias = CRT_NONE;
-         out.status = STATUS_AMBIGUOUS;
-         out.state = STATE_AMBIGUOUS;
-         out.reason = "Both CRT_HIGH and CRT_LOW swept before unambiguous confirmation.";
-         CRT_Log(cfg.enableDebug, out.reason);
-         return(false);
       }
 
       if(bearishDead && bullishDead)
@@ -272,12 +285,10 @@ bool CRT_EvaluateCandidate(const string symbol,
    return(false);
 }
 
-// After confirm, bias dies on earliest later candle that either:
-//  1) TOUCHES the target (opposite CRT extreme) — no close; includes bar 0
-//     BUY → CRT high; SELL → CRT low
-//  2) closes beyond sweep candle body (closed bar only)
-//  3) RE-TOUCHES the SWEEPER candle wick — no close; includes bar 0
-//     BUY → sweeper low; SELL → sweeper high
+// Bias clear after confirm — TP Hit / SL only (NOT mid, NOT near-TP edge).
+//  1) TOUCHES full CRT target (TP Hit) — includes bar 0
+//  2) RE-TOUCHES sweeper wick (SL-side) — includes bar 0
+//  3) Closes beyond sweeper body — closed bars only (SL)
 bool CRT_FindOppositeTargetCandle(const string symbol,
                                   const SCRTEngineConfig &cfg,
                                   const SCRTResult &r,
@@ -312,7 +323,7 @@ bool CRT_FindOppositeTargetCandle(const string symbol,
       const double c = iClose(symbol, cfg.tf, shift);
       const bool forming = (shift == 0);
 
-      // Rule A: target touched (opposite CRT extreme) — touch only
+      // TP Hit: full CRT target touched
       if(r.bias == CRT_BULLISH &&
          CRT_IsSweepHigh(h, r.crtHigh, cfg.sweepTolerancePrice))
       {
@@ -320,7 +331,7 @@ bool CRT_FindOppositeTargetCandle(const string symbol,
          outPrice = h;
          outAbove = true;
          CRT_Log(cfg.enableDebug,
-                 "BULLISH BIAS CLEARED — target (CRT high) touched | CRT_H=" +
+                 "BULLISH BIAS CLEARED — TP Hit (CRT high) | CRT_H=" +
                  DoubleToString(r.crtHigh, _Digits));
          return(true);
       }
@@ -331,12 +342,12 @@ bool CRT_FindOppositeTargetCandle(const string symbol,
          outPrice = l;
          outAbove = false;
          CRT_Log(cfg.enableDebug,
-                 "BEARISH BIAS CLEARED — target (CRT low) touched | CRT_L=" +
+                 "BEARISH BIAS CLEARED — TP Hit (CRT low) | CRT_L=" +
                  DoubleToString(r.crtLow, _Digits));
          return(true);
       }
 
-      // Rule C: re-touch sweeper wick — touch only
+      // SL: re-touch sweeper wick
       if(r.bias == CRT_BULLISH && sweeperLo > 0.0 &&
          CRT_IsSweepLow(l, sweeperLo, cfg.sweepTolerancePrice))
       {
@@ -344,7 +355,7 @@ bool CRT_FindOppositeTargetCandle(const string symbol,
          outPrice = l;
          outAbove = false;
          CRT_Log(cfg.enableDebug,
-                 "BULLISH BIAS CLEARED — sweeper low wick touched | SweeperL=" +
+                 "BULLISH BIAS CLEARED — SL (sweeper low) | SweeperL=" +
                  DoubleToString(sweeperLo, _Digits));
          return(true);
       }
@@ -355,12 +366,12 @@ bool CRT_FindOppositeTargetCandle(const string symbol,
          outPrice = h;
          outAbove = true;
          CRT_Log(cfg.enableDebug,
-                 "BEARISH BIAS CLEARED — sweeper high wick touched | SweeperH=" +
+                 "BEARISH BIAS CLEARED — SL (sweeper high) | SweeperH=" +
                  DoubleToString(sweeperHi, _Digits));
          return(true);
       }
 
-      // Rule B: body close beyond sweeper body — closed bars only
+      // SL: body close beyond sweeper body — closed bars only
       if(forming)
          continue;
 
@@ -394,8 +405,8 @@ bool CRT_ConfirmedBiasInvalidatedByOpposite(const string symbol,
 
    CRT_Log(cfg.enableDebug,
            (r.bias == CRT_BULLISH
-            ? "BULLISH BIAS INVALIDATED — opposite CRT high tapped @ "
-            : "BEARISH BIAS INVALIDATED — opposite CRT low tapped @ ") +
+            ? "BULLISH BIAS INVALIDATED @ "
+            : "BEARISH BIAS INVALIDATED @ ") +
            TimeToString(tt, TIME_DATE|TIME_MINUTES));
    return(true);
 }
@@ -468,9 +479,14 @@ void CRT_RunEngine(const string symbol, const SCRTEngineConfig &cfg, SCRTResult 
       if(haveBest && cand.confirmationTime < best.confirmationTime)
          continue;
 
+      // Journal-spent (Full TP / SL logged) — never show again
+      if(CRT_BiasIsSpent(symbol, cfg.tf, cand.confirmationTime))
+         continue;
+
       datetime tt;
       double tp;
       bool above;
+      // Clear only on TP Hit (full target) or SL — NOT mid / near-TP edge
       const bool killed = CRT_FindOppositeTargetCandle(symbol, cfg, cand, tt, tp, above);
 
       best = cand;
@@ -490,14 +506,15 @@ void CRT_RunEngine(const string symbol, const SCRTEngineConfig &cfg, SCRTResult 
 
    if(haveBest && !bestAlive)
    {
-      // Most recent CRT killed — NONE, no target residue
+      // TP Hit or SL took this CRT — no live bias (stops excess stale bias)
+      CRT_BiasMarkSpent(symbol, cfg.tf, best.confirmationTime);
       display.bias = CRT_NONE;
       display.status = STATUS_INVALIDATED;
       display.state = STATE_INVALIDATED;
       display.hasTarget = false;
       display.targetTime = 0;
       display.targetPrice = 0.0;
-      display.reason = "Bias cleared (opposite CRT / sweep takeout).";
+      display.reason = "Bias cleared (TP Hit or SL).";
       return;
    }
 

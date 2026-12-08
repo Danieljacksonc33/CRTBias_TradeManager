@@ -1,5 +1,7 @@
 //+------------------------------------------------------------------+
-//| CRT_RangeDetector.mqh — source-defined range candle              |
+//| CRT_RangeDetector.mqh — Candle A (CRT): one bar sets H/L         |
+//| CRT High = wick high, CRT Low = wick low. Later bars may sit     |
+//| inside that range until Candle B sweeps one extreme.             |
 //+------------------------------------------------------------------+
 #ifndef CRT_RANGE_DETECTOR_MQH
 #define CRT_RANGE_DETECTOR_MQH
@@ -11,7 +13,7 @@ bool CRT_IsValidRangeCandle(const double open, const double high,
 {
    const double bodyHigh = MathMax(open, close);
    const double bodyLow  = MathMin(open, close);
-   // Upper wick > 0 AND Lower wick > 0
+   // Candle A must have a real high and low (both wicks).
    return(high > bodyHigh && low < bodyLow);
 }
 

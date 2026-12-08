@@ -7,9 +7,13 @@
 input group "=== CRTBias+Trademanager (RR steps) ==="
 input double InpHalfSlTriggerR  = 1.0;   // At 1R → move SL halfway to entry
 input double InpBeTriggerR      = 1.5;   // At 1.5R → break even
-input double InpLock05TriggerR  = 2.0;   // At 2R → lock +0.5R (profit in the bag)
-input double InpLock05SlR       = 0.5;   // SL at +0.5R (e.g. risk $100 → lock ~$50)
-input double InpTrailTriggerR   = 3.0;   // At 3R → check momentum / trail
+input double InpLock05TriggerR  = 2.0;   // At 2R → lock +0.5R (risk $100 → keep $50)
+input double InpLock05SlR       = 0.5;   // Locked profit at 2R, in R
+input double InpLock80TriggerR  = 2.5;   // At 2.5R, no TP → lock +0.80R
+input double InpLock80SlR       = 0.80;  // Locked profit at 2.5R (risk $100 → keep $80)
+input double InpLock100TriggerR = 3.0;   // At 3R, no TP → lock +1R
+input double InpLock100SlR      = 1.0;   // Locked profit at 3R (risk $100 → keep $100)
+input double InpTrailTriggerR   = 1.0;   // Legacy (SwingTrail now arms at TP touch)
 
 input group "=== CRTBias+Trademanager (Momentum) ==="
 input int    InpMomLookback    = 12;
@@ -25,7 +29,7 @@ input int    InpSwingLookback  = 80;
 
 input group "=== CRTBias+Trademanager (Filters) ==="
 input bool   InpMTAEnable         = true;  // Enable trade manager
-input bool   InpOnlyChartSymbol   = false; // false = manage any pair
+input bool   InpOnlyChartSymbol   = true;  // chart symbol only (always on)
 input bool   InpUseMagicFilter    = false;
 input ulong  InpMagic             = 0;
 input bool   InpShowComment       = false; // false keeps CRT Comment dashboard

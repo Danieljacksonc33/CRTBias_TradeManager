@@ -19,6 +19,7 @@ input bool InpCancelPendingOnBiasLoss = true; // Align pendings to highest-TF CR
 // Highest → lowest. First confirmed CRT wins as authority for that symbol.
 ENUM_TIMEFRAMES CRT_PendingBiasTfLadder(const int idx)
 {
+   // H3 and higher only — matches CRT bias gate.
    switch(idx)
    {
       case 0:  return(PERIOD_MN1);
@@ -29,16 +30,11 @@ ENUM_TIMEFRAMES CRT_PendingBiasTfLadder(const int idx)
       case 5:  return(PERIOD_H6);
       case 6:  return(PERIOD_H4);
       case 7:  return(PERIOD_H3);
-      case 8:  return(PERIOD_H2);
-      case 9:  return(PERIOD_H1);
-      case 10: return(PERIOD_M30);
-      case 11: return(PERIOD_M15);
-      case 12: return(PERIOD_M5);
       default: return(PERIOD_CURRENT);
    }
 }
 
-#define CRT_PENDING_TF_LADDER_COUNT 13
+#define CRT_PENDING_TF_LADDER_COUNT 8
 
 bool CRT_PendingIsBuyOrder(const long orderType)
 {
@@ -72,7 +68,7 @@ void CRT_PendingCollectSymbols(string &symbols[])
          continue;
 
       const string symbol = OrderGetString(ORDER_SYMBOL);
-      if(symbol == "")
+      if(symbol == "" || symbol != _Symbol)
          continue;
 
       const ulong magic = (ulong)OrderGetInteger(ORDER_MAGIC);
@@ -232,8 +228,7 @@ void CRT_SyncPendingsWithBias(const SCRTEngineConfig &baseCfg,
 
       if(!CRT_PendingFindHighestTfBias(symbol, baseCfg, sweepPts, keyPts, authTf, authBias))
       {
-         // No live CRT on any ladder TF → cancel all pendings on this symbol
-         CRT_CancelPendingsOnSymbolByBias(symbol, CRT_NONE, PERIOD_CURRENT);
+         // No live CRT → do not cancel pendings
          continue;
       }
 

@@ -38,6 +38,15 @@ enum ENUM_CRT_STATUS
    STATUS_CONFLICT    = 5
 };
 
+// CRT bias only on H3 and higher (no H2 / H1 / lower).
+bool CRT_BiasTfAllowed(const ENUM_TIMEFRAMES tf)
+{
+   if(tf == PERIOD_CURRENT)
+      return(false);
+   const int sec = PeriodSeconds(tf);
+   return(sec >= 3 * 3600); // H3 = 10800s
+}
+
 enum ENUM_CRT_STATE
 {
    STATE_NONE                     = 0,
@@ -109,6 +118,8 @@ struct SCRTResult
    datetime        rangeTime;
    double          crtHigh;
    double          crtLow;
+   double          rangeOpen;
+   double          rangeClose;
    double          rangeBodyHigh;
    double          rangeBodyLow;
 
@@ -231,6 +242,8 @@ void CRT_ResultClear(SCRTResult &r)
    r.rangeTime = 0;
    r.crtHigh = 0.0;
    r.crtLow = 0.0;
+   r.rangeOpen = 0.0;
+   r.rangeClose = 0.0;
    r.rangeBodyHigh = 0.0;
    r.rangeBodyLow = 0.0;
    r.keyType = KEY_NONE;
@@ -251,6 +264,46 @@ void CRT_ResultClear(SCRTResult &r)
    r.targetPrice = 0.0;
    r.targetAbove = true;
    r.reason = "";
+}
+
+// Bias must NOT clear on mid/target/edge/sweep touch.
+// Only Full TP or SL (trade outcome) marks a confirmation spent.
+struct SCRTSpentBias
+{
+   string          symbol;
+   ENUM_TIMEFRAMES tf;
+   datetime        confirmTime;
+};
+
+SCRTSpentBias g_crtSpentBias[];
+
+bool CRT_BiasIsSpent(const string symbol, const ENUM_TIMEFRAMES tf, const datetime confirmTime)
+{
+   if(symbol == "" || confirmTime <= 0)
+      return(false);
+   const int n = ArraySize(g_crtSpentBias);
+   for(int i = 0; i < n; i++)
+   {
+      if(g_crtSpentBias[i].confirmTime == confirmTime &&
+         g_crtSpentBias[i].tf == tf &&
+         g_crtSpentBias[i].symbol == symbol)
+         return(true);
+   }
+   return(false);
+}
+
+// Call on Full TP or SL Hit only (not TP1 — runner keeps the same bias).
+void CRT_BiasMarkSpent(const string symbol, const ENUM_TIMEFRAMES tf, const datetime confirmTime)
+{
+   if(symbol == "" || confirmTime <= 0)
+      return;
+   if(CRT_BiasIsSpent(symbol, tf, confirmTime))
+      return;
+   const int n = ArraySize(g_crtSpentBias);
+   ArrayResize(g_crtSpentBias, n + 1);
+   g_crtSpentBias[n].symbol = symbol;
+   g_crtSpentBias[n].tf = tf;
+   g_crtSpentBias[n].confirmTime = confirmTime;
 }
 
 #endif
