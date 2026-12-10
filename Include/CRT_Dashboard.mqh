@@ -8,6 +8,10 @@
 #include "CRT_Scanner.mqh"
 #include "CRT_Lines.mqh"
 
+// Defined in CRT_Risk.mqh (included after InpInitialDeposit in the .mq5).
+void CRT_RiskDashUpdate();
+void CRT_RiskDashClear();
+
 #define CRT_BIAS_LETTER "CRT_BIAS_LETTER"
 #define CRT_BIAS_SUB    "CRT_BIAS_SUB"
 
@@ -108,6 +112,7 @@ void CRT_DashboardUpdate(const SCRTResult &chartResult,
    // Letter first, then prices LEFT of it — never under the glyph.
    CRT_BiasLetterUpdate(chartResult);
    CRT_PriceHudUpdate(chartResult, clrHigh, clrLow, showPriceLabels);
+   CRT_RiskDashUpdate(); // Money avail + Risk/entry (InitialDeposit)
    ChartRedraw(0);
 }
 
@@ -116,6 +121,7 @@ void CRT_DashboardClear()
    Comment("");
    CRT_BiasLetterClear();
    CRT_HudLabelDeleteAll();
+   CRT_RiskDashClear();
    for(int i = ObjectsTotal(0) - 1; i >= 0; i--)
    {
       const string name = ObjectName(0, i);

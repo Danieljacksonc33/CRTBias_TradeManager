@@ -15,6 +15,17 @@
 #define CRT_TB_V2  "CRT_TB_V2"
 #define CRT_TB_N3  "CRT_TB_N3"
 #define CRT_TB_V3  "CRT_TB_V3"
+#define CRT_TB_N_TK "CRT_TB_N_TK"
+#define CRT_TB_V_TK "CRT_TB_V_TK"
+#define CRT_TB_SEP "CRT_TB_SEP"
+#define CRT_TB_N4  "CRT_TB_N4"
+#define CRT_TB_V4  "CRT_TB_V4"
+#define CRT_TB_N5  "CRT_TB_N5"
+#define CRT_TB_V5  "CRT_TB_V5"
+#define CRT_TB_N6  "CRT_TB_N6"
+#define CRT_TB_V6  "CRT_TB_V6"
+#define CRT_TB_N7  "CRT_TB_N7"
+#define CRT_TB_V7  "CRT_TB_V7"
 
 class CCRTTurtleBias
 {
@@ -97,11 +108,19 @@ private:
 
    void DrawPanel()
    {
+      // One dark card. Risk rows = single full lines (no stacked name/value collide).
       const int xRight = 10;
       const int yTop   = 78;
-      const int width  = 196;
-      const int height = 100;
-      const color nameClr = C'232,238,248';
+      const int width  = 210;
+      const int row    = 28;   // fixed pitch — keeps every line clear
+      const int height = 16 + row * 9 + 16; // 9 rows + padding
+      const color nameClr = C'210,218,232';
+      const color muteClr = C'120,132,150';
+      const color mintClr = C'80,235,190';
+      const color cyanClr = C'70,190,255';
+      const color softClr = C'235,242,255';
+      const color takeOn  = C'80,220,150';
+      const color takeOff = C'255,100,115';
 
       if(ObjectFind(0, CRT_TB_BG) < 0)
       {
@@ -115,30 +134,71 @@ private:
       ObjectSetInteger(0, CRT_TB_BG, OBJPROP_YDISTANCE, yTop);
       ObjectSetInteger(0, CRT_TB_BG, OBJPROP_XSIZE, width);
       ObjectSetInteger(0, CRT_TB_BG, OBJPROP_YSIZE, height);
-      ObjectSetInteger(0, CRT_TB_BG, OBJPROP_BGCOLOR, C'16,20,28');
-      ObjectSetInteger(0, CRT_TB_BG, OBJPROP_COLOR, C'64,76,98');
+      ObjectSetInteger(0, CRT_TB_BG, OBJPROP_BGCOLOR, C'12,16,24');
+      ObjectSetInteger(0, CRT_TB_BG, OBJPROP_COLOR, C'40,170,160');
       ObjectSetInteger(0, CRT_TB_BG, OBJPROP_BACK, false);
       ObjectSetInteger(0, CRT_TB_BG, OBJPROP_ZORDER, 10);
 
-      const int nameX = xRight + 108;
-      const int valX  = xRight + 8;
+      const int nameX = xRight + 118;
+      const int valX  = xRight + 10;
       const int biasSide = BiasSide();
       const int retSide  = RetSide();
+      int y = yTop + 12;
 
       EnsureLabel(CRT_TB_N1);
-      PlaceLabel(CRT_TB_N1, nameX, yTop + 8, nameClr, "Bias");
+      PlaceLabel(CRT_TB_N1, nameX, y, nameClr, "Bias");
       EnsureLabel(CRT_TB_V1);
-      PlaceLabel(CRT_TB_V1, valX, yTop + 8, ColorOf(biasSide), Word(biasSide));
+      PlaceLabel(CRT_TB_V1, valX, y, ColorOf(biasSide), Word(biasSide));
+      y += row;
 
       EnsureLabel(CRT_TB_N2);
-      PlaceLabel(CRT_TB_N2, nameX, yTop + 36, nameClr, "Ret Bias");
+      PlaceLabel(CRT_TB_N2, nameX, y, nameClr, "Ret Bias");
       EnsureLabel(CRT_TB_V2);
-      PlaceLabel(CRT_TB_V2, valX, yTop + 36, ColorOf(retSide), Word(retSide));
+      PlaceLabel(CRT_TB_V2, valX, y, ColorOf(retSide), Word(retSide));
+      y += row;
 
       EnsureLabel(CRT_TB_N3);
-      PlaceLabel(CRT_TB_N3, nameX, yTop + 64, nameClr, "TF");
+      PlaceLabel(CRT_TB_N3, nameX, y, nameClr, "TF");
       EnsureLabel(CRT_TB_V3);
-      PlaceLabel(CRT_TB_V3, valX, yTop + 64, clrDodgerBlue, BiasTfShort(m_ctx.biasTf));
+      PlaceLabel(CRT_TB_V3, valX, y, cyanClr, BiasTfShort(m_ctx.biasTf));
+      y += row;
+
+      EnsureLabel(CRT_TB_N_TK);
+      PlaceLabel(CRT_TB_N_TK, nameX, y, nameClr, "Take");
+      EnsureLabel(CRT_TB_V_TK);
+      PlaceLabel(CRT_TB_V_TK, valX, y,
+                (InpTakeTrades ? takeOn : takeOff),
+                (InpTakeTrades ? "On" : "Off"));
+      y += row;
+
+      EnsureLabel(CRT_TB_SEP);
+      PlaceLabel(CRT_TB_SEP, valX, y, muteClr, "· · · · · · · ·");
+      // Hide old dual-column risk name labels (were colliding with values).
+      ObjectDelete(0, CRT_TB_N4);
+      ObjectDelete(0, CRT_TB_N5);
+      ObjectDelete(0, CRT_TB_N6);
+      ObjectDelete(0, CRT_TB_N7);
+      ObjectDelete(0, CRT_TB_V4);
+      y += row;
+
+      SCRTDepositRisk risk;
+      CRT_DepositRiskCalc(risk);
+
+      EnsureLabel(CRT_TB_V5);
+      PlaceLabel(CRT_TB_V5, valX, y, softClr,
+                StringFormat("Money  $%s  %s",
+                             DoubleToString(risk.initialDeposit, 0),
+                             CRT_RiskBracketLabel(risk.bracket)));
+      y += row;
+
+      EnsureLabel(CRT_TB_V6);
+      PlaceLabel(CRT_TB_V6, valX, y, mintClr,
+                "Entry  $" + DoubleToString(risk.riskPerEntry, 0));
+      y += row;
+
+      EnsureLabel(CRT_TB_V7);
+      PlaceLabel(CRT_TB_V7, valX, y, softClr,
+                "Total  $" + DoubleToString(risk.totalRisk, 0));
    }
 
 public:
@@ -181,6 +241,18 @@ public:
       ObjectDelete(0, CRT_TB_V2);
       ObjectDelete(0, CRT_TB_N3);
       ObjectDelete(0, CRT_TB_V3);
+      ObjectDelete(0, CRT_TB_N_TK);
+      ObjectDelete(0, CRT_TB_V_TK);
+      ObjectDelete(0, CRT_TB_SEP);
+      ObjectDelete(0, CRT_TB_N4);
+      ObjectDelete(0, CRT_TB_V4);
+      ObjectDelete(0, CRT_TB_N5);
+      ObjectDelete(0, CRT_TB_V5);
+      ObjectDelete(0, CRT_TB_N6);
+      ObjectDelete(0, CRT_TB_V6);
+      ObjectDelete(0, CRT_TB_N7);
+      ObjectDelete(0, CRT_TB_V7);
+      CRT_RiskDashClear(); // wipe old floating risk card leftovers
    }
 
    void WipeResiduals()
@@ -220,6 +292,31 @@ public:
          retBiasOut = "Bullish";
       else if(tmp.retKind == TURTLE_KIND_RET_BEAR)
          retBiasOut = "Bearish";
+      eng.Deinit();
+   }
+
+   // Silent per-symbol Bias/Ret dirs for Take gate (+1 bull, -1 bear, 0 none).
+   void Dirs(const string symbol, const ENUM_TIMEFRAMES biasTf,
+             int &biasDir, int &retDir)
+   {
+      biasDir = 0;
+      retDir = 0;
+      STurtleContext tmp;
+      TurtleContextClear(tmp);
+      tmp.symbol = symbol;
+      tmp.biasTf = TurtleBiasTfNormalize(biasTf);
+      CTurtleBiasEngine eng;
+      eng.SetDrawVisuals(false);
+      eng.Init();
+      eng.Update(tmp);
+      if(tmp.bias == TURTLE_BIAS_BUY)
+         biasDir = 1;
+      else if(tmp.bias == TURTLE_BIAS_SELL)
+         biasDir = -1;
+      if(tmp.retKind == TURTLE_KIND_RET_BULL)
+         retDir = 1;
+      else if(tmp.retKind == TURTLE_KIND_RET_BEAR)
+         retDir = -1;
       eng.Deinit();
    }
 };

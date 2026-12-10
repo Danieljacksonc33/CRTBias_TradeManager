@@ -24,6 +24,9 @@ input group "=== EA Risk (Initial Deposit — strict) ==="
 // Manual reference ONLY. Never auto from balance/equity/profit/loss.
 input double InpInitialDeposit = 1000.0; // InitialDeposit ($) — change manually to update risk
 
+input group "=== Take trade ==="
+input bool InpTakeTrades = false; // true = take the CISD entry, false = do not take
+
 #include "Include/CRT_Risk.mqh"
 #include "Include/CRT_TurtleBiasWire.mqh"
 
@@ -112,9 +115,6 @@ input int MaxCRTAgeCandles = 0; // 0 = unlimited
 
 input group "=== Debug ==="
 input bool EnableDebug = false;
-
-input group "=== Take trade ==="
-input bool InpTakeTrades = false; // true = take the CISD entry, false = do not take
 
 input group "=== CRT sheet ==="
 input bool   InpCrtSheetEnable = true; // Log a live entry tag on the CRT page

@@ -5,8 +5,10 @@
 //| Model 1A/1B share entry; SL differs (CISD vs sweeper extreme).   |
 //| Buy: wick>body → entry=body top, SL1A=CISD low; else entry=CISD  |
 //| high, SL1A=body bottom (bull open / bear close). SL1B=sweeper low|
-//| Sell mirrored. TP1=CRT mid (50%+BE); TP2=full CRT.               |
-//| H3/H4→M5/M15; D1→M15/M5; CISD TF never < M5.                     |
+//| Sell mirrored. Take only if M1B ≥1:3 to TP2. M1A 1:4R before mid|
+//| → BE both. Mid: M1A≥1:4 → SwingTrail (no bank); else TP1 50%+BE.|
+//| M1A SL + M1B live: at 1:2.5R lock SL→1:2R → TP2.                 |
+//| CISD ≥M15: H3/H4/H6→15m only; D1→H4 (H1 fallback).               |
 //+------------------------------------------------------------------+
 #ifndef CRT_ENTRY_MQH
 #define CRT_ENTRY_MQH
@@ -48,7 +50,10 @@ struct SCRTEntrySlot
    double          fillPrice; // live fill (BE after TP1)
    bool            tp1Done;   // TP1 banked (50%) + SL→entry
    datetime        tp1Time;   // when TP1 banked (BE SL arms from here)
+   bool            earlyBe;   // M1A hit 1:4R before mid → both SL→entry
+   bool            midTrail;  // mid hit with M1A ≥1:4 — trail, no 50% bank
    bool            m1aSlHit;  // Model 1A stopped; M1B may still be live
+   bool            m1bLockDone; // M1B SL locked to 1:2 after 1:2.5R
    datetime        orderTry;
    bool            logged;
    bool            sheetSent;
@@ -115,15 +120,15 @@ bool CRT_WeekendClosed()
    return(CRT_CentralClosedAtUtc(TimeGMT()));
 }
 
-// Hard blackout: 15:45–16:45 America/Chicago (CST/CDT). Wide-spread window.
-// Inclusive of 15:45 and 16:45. Buy and sell — no new CRT entries.
+// Hard blackout: 15:30–17:30 America/Chicago (CST/CDT).
+// Inclusive of 3:30 PM and 5:30 PM Central. Buy and sell — no new CRT entries.
 bool CRT_SpreadBlackoutAtUtc(const datetime utc)
 {
    const int off = CRT_CentralIsDaylight(utc) ? -5 * 3600 : -6 * 3600;
    MqlDateTime c;
    TimeToStruct(utc + off, c);
    const int hm = c.hour * 60 + c.min;
-   return(hm >= (15 * 60 + 45) && hm <= (16 * 60 + 45));
+   return(hm >= (15 * 60 + 30) && hm <= (17 * 60 + 30));
 }
 
 bool CRT_SpreadBlackout()
@@ -156,6 +161,9 @@ bool CRT_SpanIsOpen(const datetime brokerOpen, const datetime brokerEnd)
 }
 
 #define CRT_TRADE_MAGIC 880011
+
+// Defined in CRT_News.mqh (included from CRT_Objects after this file).
+bool CRT_NewsBlocksTake(const string symbol);
 
 bool CRT_IsExecutionHost()
 {
@@ -378,20 +386,26 @@ private:
       return(PERIOD_CURRENT);
    }
 
-   // CISD confirm TF floor: never below M5 (force-stop M1/M3).
+   // CISD confirm TF floor: never below M15.
+   ENUM_TIMEFRAMES CisdFloorM15(const ENUM_TIMEFRAMES tf) const
+   {
+      if(tf == PERIOD_CURRENT)
+         return(PERIOD_M15);
+      if(PeriodSeconds(tf) > 0 && PeriodSeconds(tf) < PeriodSeconds(PERIOD_M15))
+         return(PERIOD_M15);
+      return(tf);
+   }
+
+   // Compat name — same as CisdFloorM15.
    ENUM_TIMEFRAMES CisdFloorM5(const ENUM_TIMEFRAMES tf) const
    {
-      if(tf == PERIOD_CURRENT || tf == PERIOD_M1 || tf == PERIOD_M3)
-         return(PERIOD_M5);
-      if(PeriodSeconds(tf) > 0 && PeriodSeconds(tf) < PeriodSeconds(PERIOD_M5))
-         return(PERIOD_M5);
-      return(tf);
+      return(CisdFloorM15(tf));
    }
 
    bool CisdTfAllowed(const ENUM_TIMEFRAMES tf) const
    {
       return(tf != PERIOD_CURRENT &&
-             PeriodSeconds(tf) >= PeriodSeconds(PERIOD_M5));
+             PeriodSeconds(tf) >= PeriodSeconds(PERIOD_M15));
    }
 
    // Dual-leg RR comment helpers (journal only — does not change trade logic).
@@ -417,22 +431,23 @@ private:
 
    ENUM_TIMEFRAMES CisdTf(const ENUM_TIMEFRAMES biasTf) const
    {
-      // Primary CISD TF — all ≥ M5: H3→5m, H4→5m, D1→15m, …
+      // Primary CISD TF — all ≥ M15. D1→H4; H3/H4/H6→15m.
       ENUM_TIMEFRAMES tf = PERIOD_CURRENT;
       if(biasTf == PERIOD_MN1) tf = PERIOD_H4;
       else if(biasTf == PERIOD_W1)  tf = PERIOD_H1;
-      else if(biasTf == PERIOD_D1)  tf = PERIOD_M15;
+      else if(biasTf == PERIOD_D1)  tf = PERIOD_H4;
       else if(biasTf == PERIOD_H12) tf = PERIOD_M15;
-      else if(biasTf == PERIOD_H8)  tf = PERIOD_M5;
-      else if(biasTf == PERIOD_H6)  tf = PERIOD_M5;
-      else if(biasTf == PERIOD_H4)  tf = PERIOD_M5;
-      else if(biasTf == PERIOD_H3)  tf = PERIOD_M5;
-      else if(biasTf == PERIOD_H2)  tf = PERIOD_M5;
-      else if(biasTf == PERIOD_H1)  tf = PERIOD_M5;
-      return(CisdFloorM5(tf));
+      else if(biasTf == PERIOD_H8)  tf = PERIOD_M15;
+      else if(biasTf == PERIOD_H6)  tf = PERIOD_M15;
+      else if(biasTf == PERIOD_H4)  tf = PERIOD_M15;
+      else if(biasTf == PERIOD_H3)  tf = PERIOD_M15;
+      else if(biasTf == PERIOD_H2)  tf = PERIOD_M15;
+      else if(biasTf == PERIOD_H1)  tf = PERIOD_M15;
+      return(CisdFloorM15(tf));
    }
 
-   // Primary + fallback (≥ M5). Primary first touch wins; fallback only if none.
+   // Primary + fallback (≥ M15). Primary first; fallback only if none.
+   // H3/H4/H6: no fallback. D1: H4 primary, H1 fallback.
    int CisdTfList(const ENUM_TIMEFRAMES biasTf, ENUM_TIMEFRAMES &out[]) const
    {
       ArrayResize(out, 0);
@@ -443,16 +458,15 @@ private:
       ENUM_TIMEFRAMES secondary = PERIOD_CURRENT;
       if(biasTf == PERIOD_MN1) secondary = PERIOD_H1;
       else if(biasTf == PERIOD_W1)  secondary = PERIOD_M15;
-      else if(biasTf == PERIOD_D1)  secondary = PERIOD_M5;   // D1: 15m or 5m
-      else if(biasTf == PERIOD_H12) secondary = PERIOD_M5;
-      else if(biasTf == PERIOD_H8)  secondary = PERIOD_M5;
-      else if(biasTf == PERIOD_H6)  secondary = PERIOD_M5;
-      else if(biasTf == PERIOD_H4)  secondary = PERIOD_M15;  // H4: 5m or 15m
-      else if(biasTf == PERIOD_H3)  secondary = PERIOD_M15;  // H3: 5m or 15m
-      else if(biasTf == PERIOD_H2)  secondary = PERIOD_M15;
-      else if(biasTf == PERIOD_H1)  secondary = PERIOD_M15;
+      else if(biasTf == PERIOD_D1)  secondary = PERIOD_H1;   // D1: H4 → H1
+      else if(biasTf == PERIOD_H12) secondary = PERIOD_M30;
+      else if(biasTf == PERIOD_H8)  secondary = PERIOD_M30;
+      // H6 / H4 / H3 — no fallback
+      else if(biasTf == PERIOD_H2)  secondary = PERIOD_M30;
+      else if(biasTf == PERIOD_H1)  secondary = PERIOD_M30;
 
-      secondary = CisdFloorM5(secondary);
+      if(secondary != PERIOD_CURRENT)
+         secondary = CisdFloorM15(secondary);
 
       ArrayResize(out, 1);
       out[0] = primary;
@@ -576,6 +590,25 @@ private:
             return(full);
       }
       return(0.0);
+   }
+
+   // Reward:risk from entry→target using that leg's SL. 0 if invalid.
+   double LegRr(const double entry, const double sl, const double target) const
+   {
+      const double risk = MathAbs(entry - sl);
+      if(risk <= 0.0 || entry <= 0.0 || target <= 0.0)
+         return(0.0);
+      return(MathAbs(target - entry) / risk);
+   }
+
+   bool CommentIsM1A(const string comment) const
+   {
+      return(StringFind(comment, "M1A") >= 0);
+   }
+
+   bool CommentIsM1B(const string comment) const
+   {
+      return(StringFind(comment, "M1B") >= 0);
    }
 
    // First LTF bar AFTER sweeper close that tags the break. 0 = not yet.
@@ -803,7 +836,10 @@ private:
       s.fillPrice = 0.0;
       s.tp1Done = false;
       s.tp1Time = 0;
+      s.earlyBe = false;
+      s.midTrail = false;
       s.m1aSlHit = false;
+      s.m1bLockDone = false;
       s.orderTry = 0;
       s.logged = false;
       s.sheetSent = false;
@@ -951,7 +987,10 @@ private:
          m_slot[idx].fillPrice = 0.0;
          m_slot[idx].tp1Done = false;
          m_slot[idx].tp1Time = 0;
+         m_slot[idx].earlyBe = false;
+         m_slot[idx].midTrail = false;
          m_slot[idx].m1aSlHit = false;
+         m_slot[idx].m1bLockDone = false;
          m_slot[idx].orderTry = 0;
          m_slot[idx].sl = 0.0;
          m_slot[idx].slB = 0.0;
@@ -1280,8 +1319,7 @@ private:
          return;
 
       // --- CISD not locked yet: first touch on primary LTF, else next TF ---
-      // Do NOT pick "earliest open" across M5/M15 — an M15 open can beat the
-      // true first M5 touch just because the coarser bar started earlier.
+      // Primary first; secondary only if primary had none. Never < M15.
       if(s.cisdTime == 0)
       {
          ENUM_TIMEFRAMES tfs[];
@@ -1296,7 +1334,7 @@ private:
          for(int i = 0; i < nTf; i++)
          {
             if(!CisdTfAllowed(tfs[i]))
-               continue; // hard ban < M5
+               continue; // hard ban < M15
             if(!CRT_SymbolReady(s.symbol, tfs[i]))
             {
                datetime tmp[];
@@ -1317,7 +1355,7 @@ private:
          if(bestT <= 0 || bestTf == PERIOD_CURRENT || bestShift < 0)
             return;
 
-         bestTf = CisdFloorM5(bestTf);
+         bestTf = CisdFloorM15(bestTf);
          if(!CisdTfAllowed(bestTf))
             return;
          s.cisdTf = bestTf;
@@ -1667,13 +1705,61 @@ private:
       // Strict: no new buy/sell during 3:45–4:45 PM Central (wide spreads).
       if(CRT_SpreadBlackout())
          return;
+      // Red-folder (HIGH) news ± window — no new takes on that pair.
+      if(CRT_NewsBlocksTake(s.symbol))
+      {
+         const datetime nowSkip = TimeCurrent();
+         if(s.orderTry == 0 || (nowSkip - s.orderTry) >= 60)
+         {
+            s.orderTry = nowSkip;
+            Print("CRT trade — skip ", PairName(s.symbol), " ",
+                  TfSpoken(s.biasTf), " red-folder news window");
+         }
+         return;
+      }
       ApplyStop(s); // Model 1A/1B
       const bool isBuy = (s.bias == CRT_BULLISH);
+      // Only take when CRT side matches Turtle Bias OR Ret Bias (same symbol).
+      {
+         int biasDir = 0, retDir = 0;
+         CCRTTurtleBias panel;
+         panel.Dirs(s.symbol, (ENUM_TIMEFRAMES)InpTurtleBiasTf, biasDir, retDir);
+         const int need = isBuy ? 1 : -1;
+         if(biasDir != need && retDir != need)
+         {
+            const datetime nowSkip = TimeCurrent();
+            if(s.orderTry == 0 || (nowSkip - s.orderTry) >= 60)
+            {
+               s.orderTry = nowSkip;
+               Print("CRT trade — skip ", PairName(s.symbol), " ",
+                     TfSpoken(s.biasTf), " ", (isBuy ? "BUY" : "SELL"),
+                     " not aligned with Bias(", IntegerToString(biasDir),
+                     ")/Ret(", IntegerToString(retDir), ")");
+            }
+            return;
+         }
+      }
       // Order TP is always TP2 (full CRT). TP1 is managed as 50% bank + BE.
       const double tp2 = TpFull(s);
       // Always Model 1A + 1B together.
       if(!Model1BothOk(s, tp2))
          return;
+      // Do not take unless M1B offers at least 1:3 to full CRT (TP2).
+      {
+         const double m1bRr = LegRr(s.entry, s.slB, tp2);
+         if(m1bRr + 1.0e-12 < 3.0)
+         {
+            const datetime nowSkip = TimeCurrent();
+            if(s.orderTry == 0 || (nowSkip - s.orderTry) >= 60)
+            {
+               s.orderTry = nowSkip;
+               Print("CRT trade — skip ", PairName(s.symbol), " ",
+                     TfSpoken(s.biasTf), " M1B RR 1:",
+                     DoubleToString(m1bRr, 2), " < 1:3 (TP2)");
+            }
+            return;
+         }
+      }
       if(!CRT_SpreadGood(s.symbol, s.entry, s.sl) ||
          !CRT_SpreadGood(s.symbol, s.entry, s.slB))
          return;
@@ -1744,7 +1830,10 @@ private:
       s.fillPrice = price;
       s.tp1Done = false;
       s.tp1Time = 0;
+      s.earlyBe = false;
+      s.midTrail = false;
       s.m1aSlHit = false;
+      s.m1bLockDone = false;
       if(s.retestTime <= 0)
          s.retestTime = now;
       CRT_XmlSetEntry(PairName(s.symbol), TfSpoken(s.biasTf), s.confirmTime,
@@ -1831,16 +1920,21 @@ private:
       if(s.retestTime <= 0)
          return;
 
-      // Strict: TP1 banks 50% + SL→entry; runner to TP2.
+      // Mid: M1A RR≥1:4 → SwingTrail (no bank); else TP1 50%+BE → TP2.
+      // M1A SL + M1B live: at 1:2.5R lock M1B SL to 1:2R, run to TP2.
       if(s.ready && s.cisdClosed && s.passTime > 0 && s.cisdTime > 0)
       {
          const double mid = MidRange(s);
          const double full = TpFull(s);
          const double pt = SymbolInfoDouble(s.symbol, SYMBOL_POINT);
 
-         // 1) TP1 (CRT mid) — bank half + SL→entry. Skip if entry already past mid
-         //    (otherwise history h>=mid / l<=mid would fire instantly).
-         if(!s.tp1Done && mid > 0.0)
+         SyncLiveLegs(s);
+
+         // 0) M1A reaches 1:4R while CRT mid still ahead → BE both (no bank).
+         ManageEarlyBeBoth(s);
+
+         // 1) CRT mid — branch on M1A RR at mid.
+         if(!s.tp1Done && !s.midTrail && mid > 0.0)
          {
             const double px = (s.fillPrice > 0.0) ? s.fillPrice : s.entry;
             const bool tp1Ahead = (px > 0.0) &&
@@ -1860,7 +1954,14 @@ private:
                const double tpHi = (s.bias == CRT_BULLISH) ? mid : hi;
                const double tpLo = (s.bias == CRT_BULLISH) ? lo : mid;
                if(CRT_XmlHitTpNow(s.symbol, s.biasTf, s.bias, s.retestTime, tpHi, tpLo))
-                  BankTp1(s, pair, tf);
+               {
+                  const double slA = Model1TighterSl(s);
+                  const double m1aRr = LegRr(px, slA, mid);
+                  if(m1aRr + 1.0e-12 >= 4.0)
+                     ArmMidTrail(s, pair, tf, m1aRr);
+                  else
+                     BankTp1(s, pair, tf);
+               }
             }
          }
 
@@ -1888,10 +1989,11 @@ private:
          ApplyStop(s);
          const ENUM_TIMEFRAMES slTf = (s.cisdTf != PERIOD_CURRENT) ? s.cisdTf : s.biasTf;
          datetime slSince = s.retestTime;
-         if(s.tp1Done && s.tp1Time > 0)
+         if((s.tp1Done || s.earlyBe) && s.tp1Time > 0)
             slSince = s.tp1Time;
 
          // 3a) M1A SL while M1B still open → update Result now (row stays live).
+         // Skip after TP1 bank (both already BE). Mid-trail keeps M1A SL live.
          if(!s.tp1Done && !s.m1aSlHit)
          {
             const double slA = Model1TighterSl(s);
@@ -1907,19 +2009,34 @@ private:
             }
          }
 
-         // 3b) Wider stop (1B) or BE after TP1 → final Result.
+         // 3a2) After M1A dies: at M1B 1:2.5R lock SL to 1:2R, keep TP2.
+         ManageM1bLock(s);
+
+         // 3b) Wider stop (1B) or BE after early-1:4 / TP1 → final Result.
          double slWatch = Model1WiderSl(s);
-         if(s.tp1Done)
+         if(s.tp1Done || s.earlyBe)
          {
             const double be = (s.fillPrice > 0.0) ? s.fillPrice : s.entry;
             if(be > 0.0)
                slWatch = be;
          }
+         else if(s.m1bLockDone)
+         {
+            const double px = (s.fillPrice > 0.0) ? s.fillPrice : s.entry;
+            const double riskB = MathAbs(px - Model1WiderSl(s));
+            if(px > 0.0 && riskB > 0.0)
+            {
+               if(s.bias == CRT_BULLISH)
+                  slWatch = px + 2.0 * riskB;
+               else if(s.bias == CRT_BEARISH)
+                  slWatch = px - 2.0 * riskB;
+            }
+         }
          if(slWatch > 0.0 &&
             CRT_XmlHitSlNow(s.symbol, slTf, s.bias, slSince, slWatch))
          {
-            // After TP1: journal BE (with M1A/M1B RR), not SL. CSV row kept.
-            if(s.tp1Done)
+            // After early BE / TP1: journal BE (with M1A/M1B RR), not SL.
+            if(s.tp1Done || s.earlyBe)
             {
                const string beOut = BeDualOutcome(s);
                CRT_XmlMarkFail(pair, tf, s.confirmTime, beOut,
@@ -1933,6 +2050,267 @@ private:
             if(s.symbol == _Symbol && !ChartHasLiveVisualSlot())
                CRT_ClearInvalidBiasResidues();
          }
+      }
+   }
+
+   // M1A 1:4R before CRT mid → move both legs SL to entry (full size, TP kept).
+   void ManageEarlyBeBoth(SCRTEntrySlot &s)
+   {
+      if(s.earlyBe || s.tp1Done || s.midTrail || s.xmlDone || s.m1aSlHit)
+         return;
+
+      const double entry = (s.fillPrice > 0.0) ? s.fillPrice : s.entry;
+      const double slA = Model1TighterSl(s);
+      const double mid = MidRange(s);
+      const double risk = MathAbs(entry - slA);
+      if(entry <= 0.0 || slA <= 0.0 || risk <= 0.0 || mid <= 0.0)
+         return;
+
+      // Only when mid is still ahead of entry (otherwise mid path owns it).
+      const bool midAhead = (s.bias == CRT_BULLISH && mid > entry) ||
+                            (s.bias == CRT_BEARISH && mid < entry);
+      if(!midAhead)
+         return;
+
+      const double r4 = 4.0 * risk;
+      double lvl4 = 0.0;
+      bool hit4 = false;
+      bool midAlready = false;
+
+      if(s.bias == CRT_BULLISH)
+      {
+         lvl4 = entry + r4;
+         // 1:4 must be before mid — else mid arrives first.
+         if(lvl4 + 1.0e-12 >= mid)
+            return;
+         const double bid = SymbolInfoDouble(s.symbol, SYMBOL_BID);
+         if(bid > 0.0 && bid + 1.0e-12 >= mid)
+            midAlready = true;
+         if(bid > 0.0 && bid + 1.0e-12 >= lvl4)
+            hit4 = true;
+         else if(CRT_XmlHitTpNow(s.symbol, s.biasTf, s.bias, s.retestTime, lvl4, entry))
+            hit4 = true;
+         if(CRT_XmlHitTpNow(s.symbol, s.biasTf, s.bias, s.retestTime, mid, entry))
+            midAlready = true;
+      }
+      else if(s.bias == CRT_BEARISH)
+      {
+         lvl4 = entry - r4;
+         if(lvl4 - 1.0e-12 <= mid)
+            return;
+         const double ask = SymbolInfoDouble(s.symbol, SYMBOL_ASK);
+         if(ask > 0.0 && ask - 1.0e-12 <= mid)
+            midAlready = true;
+         if(ask > 0.0 && ask - 1.0e-12 <= lvl4)
+            hit4 = true;
+         else if(CRT_XmlHitTpNow(s.symbol, s.biasTf, s.bias, s.retestTime, entry, lvl4))
+            hit4 = true;
+         if(CRT_XmlHitTpNow(s.symbol, s.biasTf, s.bias, s.retestTime, entry, mid))
+            midAlready = true;
+      }
+      if(!hit4 || midAlready || lvl4 <= 0.0)
+         return;
+
+      s.earlyBe = true;
+      if(s.tp1Time <= 0)
+         s.tp1Time = TimeCurrent();
+      const int digits = (int)SymbolInfoInteger(s.symbol, SYMBOL_DIGITS);
+      Print("CRT early BE — ", PairName(s.symbol), " ", TfSpoken(s.biasTf),
+            " M1A 1:4 before mid @ ", DoubleToString(lvl4, digits),
+            " → both SL→entry (no bank)");
+
+      if(!InpTakeTrades || !s.taken)
+         return;
+
+      const double be = CRT_NormPx(s.symbol, entry);
+      const double tpKeepPlan = CRT_NormPx(s.symbol, TpFull(s));
+      g_cf_trade.SetExpertMagicNumber(CRT_TRADE_MAGIC);
+      g_cf_trade.SetDeviationInPoints(InpSlippagePoints);
+      g_cf_trade.SetTypeFillingBySymbol(s.symbol);
+
+      for(int i = PositionsTotal() - 1; i >= 0; i--)
+      {
+         const ulong t = PositionGetTicket(i);
+         if(t == 0 || !PositionSelectByTicket(t))
+            continue;
+         if(PositionGetString(POSITION_SYMBOL) != s.symbol)
+            continue;
+         if((ulong)PositionGetInteger(POSITION_MAGIC) != CRT_TRADE_MAGIC)
+            continue;
+
+         const double openPx = PositionGetDouble(POSITION_PRICE_OPEN);
+         if(s.fillPrice <= 0.0 && openPx > 0.0)
+            s.fillPrice = openPx;
+         const double useBe = CRT_NormPx(s.symbol,
+                                        (s.fillPrice > 0.0) ? s.fillPrice : openPx);
+         const double curTp = PositionGetDouble(POSITION_TP);
+         const double useTp = (curTp > 0.0) ? curTp : tpKeepPlan;
+         if(useBe <= 0.0)
+            continue;
+         if(!g_cf_trade.PositionModify(t, useBe, useTp))
+            Print("CRT early BE — modify failed ticket=",
+                  IntegerToString((long)t), " ret=",
+                  g_cf_trade.ResultRetcode(), " ",
+                  g_cf_trade.ResultRetcodeDescription());
+      }
+   }
+
+   // Live: M1A ticket gone while M1B still open → treat as M1A SL.
+   void SyncLiveLegs(SCRTEntrySlot &s)
+   {
+      if(!s.taken || s.m1aSlHit || s.tp1Done || s.xmlDone)
+         return;
+
+      bool hasA = false;
+      bool hasB = false;
+      for(int i = PositionsTotal() - 1; i >= 0; i--)
+      {
+         const ulong t = PositionGetTicket(i);
+         if(t == 0 || !PositionSelectByTicket(t))
+            continue;
+         if(PositionGetString(POSITION_SYMBOL) != s.symbol)
+            continue;
+         if((ulong)PositionGetInteger(POSITION_MAGIC) != CRT_TRADE_MAGIC)
+            continue;
+         const string c = PositionGetString(POSITION_COMMENT);
+         if(CommentIsM1A(c))
+            hasA = true;
+         if(CommentIsM1B(c))
+            hasB = true;
+      }
+      if(!hasA && hasB)
+      {
+         s.m1aSlHit = true;
+         CRT_XmlMarkM1aStopped(PairName(s.symbol), TfSpoken(s.biasTf), s.confirmTime);
+         Print("CRT live — ", PairName(s.symbol), " M1A closed | M1B still open");
+      }
+   }
+
+   // Mid hit with M1A ≥1:4 RR: arm SwingTrail on M1A only — no 50% bank.
+   void ArmMidTrail(SCRTEntrySlot &s, const string pair, const string tf,
+                    const double m1aRr)
+   {
+      if(s.midTrail || s.tp1Done)
+         return;
+
+      s.midTrail = true;
+      s.tp1Time = TimeCurrent();
+      const string note = StringFormat(
+         "Mid trail M1A 1:%d — no 50%% bank; SwingTrail on",
+         (int)MathRound(m1aRr));
+      CRT_XmlMarkTp1Banked(pair, tf, s.confirmTime, note);
+      Print("CRT mid trail — ", PairName(s.symbol), " ", tf,
+            " M1A RR≈1:", DoubleToString(m1aRr, 2),
+            " ≥1:4 → SwingTrail (no 50% bank)");
+
+      if(!InpTakeTrades || !s.taken)
+         return;
+
+      g_cf_trade.SetExpertMagicNumber(CRT_TRADE_MAGIC);
+      g_cf_trade.SetDeviationInPoints(InpSlippagePoints);
+      g_cf_trade.SetTypeFillingBySymbol(s.symbol);
+
+      for(int i = PositionsTotal() - 1; i >= 0; i--)
+      {
+         const ulong t = PositionGetTicket(i);
+         if(t == 0 || !PositionSelectByTicket(t))
+            continue;
+         if(PositionGetString(POSITION_SYMBOL) != s.symbol)
+            continue;
+         if((ulong)PositionGetInteger(POSITION_MAGIC) != CRT_TRADE_MAGIC)
+            continue;
+         if(!CommentIsM1A(PositionGetString(POSITION_COMMENT)))
+            continue;
+
+         // Same key MTA reads — arms SwingTrail on next manage tick.
+         GlobalVariableSet("CF_RUN_" + IntegerToString((long)t), 1.0);
+         const double curSl = PositionGetDouble(POSITION_SL);
+         const double curTp = PositionGetDouble(POSITION_TP);
+         if(curTp > 0.0)
+         {
+            if(!g_cf_trade.PositionModify(t, curSl, 0.0))
+               Print("CRT mid trail — clear TP failed ticket=",
+                     IntegerToString((long)t), " ret=",
+                     g_cf_trade.ResultRetcode());
+         }
+      }
+   }
+
+   // After M1A SL: when M1B reaches 1:2.5R, lock SL at 1:2R and keep TP2.
+   void ManageM1bLock(SCRTEntrySlot &s)
+   {
+      if(!s.m1aSlHit || s.m1bLockDone || s.tp1Done || s.xmlDone)
+         return;
+
+      const double entry = (s.fillPrice > 0.0) ? s.fillPrice : s.entry;
+      const double slB = Model1WiderSl(s);
+      const double risk = MathAbs(entry - slB);
+      if(entry <= 0.0 || slB <= 0.0 || risk <= 0.0)
+         return;
+
+      const double trigger = 2.5 * risk;
+      const double lockDist = 2.0 * risk;
+      double lockSl = 0.0;
+      bool hit = false;
+      if(s.bias == CRT_BULLISH)
+      {
+         lockSl = entry + lockDist;
+         const double bid = SymbolInfoDouble(s.symbol, SYMBOL_BID);
+         if(bid > 0.0 && bid + 1.0e-12 >= entry + trigger)
+            hit = true;
+         else if(CRT_XmlHitTpNow(s.symbol, s.biasTf, s.bias, s.retestTime,
+                                 entry + trigger, entry))
+            hit = true;
+      }
+      else if(s.bias == CRT_BEARISH)
+      {
+         lockSl = entry - lockDist;
+         const double ask = SymbolInfoDouble(s.symbol, SYMBOL_ASK);
+         if(ask > 0.0 && ask - 1.0e-12 <= entry - trigger)
+            hit = true;
+         else if(CRT_XmlHitTpNow(s.symbol, s.biasTf, s.bias, s.retestTime,
+                                 entry, entry - trigger))
+            hit = true;
+      }
+      if(!hit || lockSl <= 0.0)
+         return;
+
+      s.m1bLockDone = true;
+      const int digits = (int)SymbolInfoInteger(s.symbol, SYMBOL_DIGITS);
+      Print("CRT M1B lock — ", PairName(s.symbol),
+            " 1:2.5R → SL@1:2 ", DoubleToString(lockSl, digits),
+            " | run to TP2");
+
+      if(!InpTakeTrades || !s.taken)
+         return;
+
+      const double tpKeep = CRT_NormPx(s.symbol, TpFull(s));
+      const double slPx = CRT_NormPx(s.symbol, lockSl);
+      g_cf_trade.SetExpertMagicNumber(CRT_TRADE_MAGIC);
+      g_cf_trade.SetDeviationInPoints(InpSlippagePoints);
+      g_cf_trade.SetTypeFillingBySymbol(s.symbol);
+
+      for(int i = PositionsTotal() - 1; i >= 0; i--)
+      {
+         const ulong t = PositionGetTicket(i);
+         if(t == 0 || !PositionSelectByTicket(t))
+            continue;
+         if(PositionGetString(POSITION_SYMBOL) != s.symbol)
+            continue;
+         if((ulong)PositionGetInteger(POSITION_MAGIC) != CRT_TRADE_MAGIC)
+            continue;
+         if(!CommentIsM1B(PositionGetString(POSITION_COMMENT)))
+            continue;
+
+         // Drop any early trail arm — M1B keeps fixed TP2 after lock.
+         GlobalVariableDel("CF_RUN_" + IntegerToString((long)t));
+         const double curTp = PositionGetDouble(POSITION_TP);
+         const double useTp = (curTp > 0.0) ? curTp : tpKeep;
+         if(!g_cf_trade.PositionModify(t, slPx, useTp))
+            Print("CRT M1B lock — modify failed ticket=",
+                  IntegerToString((long)t), " ret=",
+                  g_cf_trade.ResultRetcode(), " ",
+                  g_cf_trade.ResultRetcodeDescription());
       }
    }
 

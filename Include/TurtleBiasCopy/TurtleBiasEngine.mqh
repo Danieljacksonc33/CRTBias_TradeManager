@@ -14,6 +14,7 @@
 #define TURTLE_LBL_3 "CRT_TB_CANDLE_3"
 #define TURTLE_DOL   "CRT_TB_DOL"
 #define TURTLE_DOL2  "CRT_TB_DOL2"
+#define TURTLE_DOL3  "CRT_TB_DOL3"
 #define TURTLE_C150  "CRT_TB_C1_50"
 #define TURTLE_SWEEP "CRT_TB_SWEEP"
 
@@ -25,11 +26,13 @@ private:
    bool            m_seeded;
    ENUM_TIMEFRAMES m_tf;
    double          m_dol;          // DOL1 price
-   datetime        m_dol_bar_t;    // bias-TF bar that printed DOL1 extreme
+   datetime        m_dol_bar_t;    // bar that printed DOL1 extreme
    datetime        m_dol_c1_time;  // C1 time when DOL was last reset
    int             m_dol_side;     // +1 bull (high side), -1 bear (low side), 0 off
    double          m_dol2;         // DOL2 = next more-extreme closed W1
    datetime        m_dol2_bar_t;   // W1 bar that owns DOL2
+   double          m_dol3;         // DOL3 = next more-extreme closed W1 after DOL2
+   datetime        m_dol3_bar_t;   // W1 bar that owns DOL3
    bool            m_drawVisuals;  // CRT: false = scan-only (Words must not wipe chart)
 
    ENUM_TURTLE_BIAS_KIND KindFrom(const BiasType t) const
@@ -109,12 +112,22 @@ private:
       ObjectDelete(0, TURTLE_DOL + "_LBL");
       ObjectDelete(0, TURTLE_DOL2);
       ObjectDelete(0, TURTLE_DOL2 + "_LBL");
+      ObjectDelete(0, TURTLE_DOL3);
+      ObjectDelete(0, TURTLE_DOL3 + "_LBL");
+      ObjectDelete(0, "CRT_TB_DOL0");
+      ObjectDelete(0, "CRT_TB_DOL0_LBL");
    }
 
    void ClearDOL2Only() const
    {
       ObjectDelete(0, TURTLE_DOL2);
       ObjectDelete(0, TURTLE_DOL2 + "_LBL");
+   }
+
+   void ClearDOL3Only() const
+   {
+      ObjectDelete(0, TURTLE_DOL3);
+      ObjectDelete(0, TURTLE_DOL3 + "_LBL");
    }
 
    // Same ladder idea as Model One H4 1→2: next older closed W1 more extreme than DOL1.
@@ -294,26 +307,6 @@ private:
       return(lo <= level);    // bear draw — tagged the low
    }
 
-   // DOL2 → DOL1; find next weekly extreme for new DOL2.
-   bool PromoteDOLOnTouch(const string sym, const int side)
-   {
-      if(side == 0 || m_dol2 <= 0.0 || m_dol2_bar_t <= 0)
-         return(false);
-
-      m_dol = m_dol2;
-      m_dol_bar_t = m_dol2_bar_t;
-      m_dol2 = 0.0;
-      m_dol2_bar_t = 0;
-
-      if(!FindDOL2Weekly(sym, m_dol_bar_t, m_dol, side, m_dol2_bar_t, m_dol2))
-      {
-         m_dol2 = 0.0;
-         m_dol2_bar_t = 0;
-         ClearDOL2Only();
-      }
-      return(true);
-   }
-
    // How far price has already reached from C1 (closed + forming).
    void DOLReachFromC1(const string sym, const ENUM_TIMEFRAMES tf,
                        const datetime c1t, const int side,
@@ -350,8 +343,82 @@ private:
       }
    }
 
-   // DOL1 / DOL2 ladder: seed from bias extreme, then on each touch of DOL1
-   // promote DOL2→DOL1 and find the next weekly extreme (keep both moving).
+   // London AdvanceTwoThreeFromOne: from current 1, push 2 and 3 further.
+   void DOLAdvanceTwoThreeFromOne(const string sym, const int side)
+   {
+      m_dol2 = 0.0;
+      m_dol2_bar_t = 0;
+      m_dol3 = 0.0;
+      m_dol3_bar_t = 0;
+      if(side == 0 || m_dol <= 0.0 || m_dol_bar_t <= 0)
+         return;
+
+      if(!FindDOL2Weekly(sym, m_dol_bar_t, m_dol, side, m_dol2_bar_t, m_dol2))
+      {
+         m_dol2 = 0.0;
+         m_dol2_bar_t = 0;
+         return;
+      }
+      if(!FindDOL2Weekly(sym, m_dol2_bar_t, m_dol2, side, m_dol3_bar_t, m_dol3))
+      {
+         m_dol3 = 0.0;
+         m_dol3_bar_t = 0;
+      }
+   }
+
+   // London RotateMarks: fail/tap @1 → 2 becomes 1, 3 becomes 2, find new 3.
+   void DOLRotateMarks(const string sym, const int side)
+   {
+      if(side == 0)
+         return;
+
+      if(m_dol2 <= 0.0 || m_dol2_bar_t <= 0)
+      {
+         m_dol = 0.0;
+         m_dol_bar_t = 0;
+         m_dol2 = 0.0;
+         m_dol2_bar_t = 0;
+         m_dol3 = 0.0;
+         m_dol3_bar_t = 0;
+         ClearDOL();
+         return;
+      }
+
+      m_dol = m_dol2;
+      m_dol_bar_t = m_dol2_bar_t;
+      m_dol2 = m_dol3;
+      m_dol2_bar_t = m_dol3_bar_t;
+      m_dol3 = 0.0;
+      m_dol3_bar_t = 0;
+
+      DOLAdvanceTwoThreeFromOne(sym, side);
+   }
+
+   // True if any bias-TF bar AFTER the DOL1 bar has tapped the level (London "once tapped").
+   bool DOLTouchedAfterBar(const string sym, const ENUM_TIMEFRAMES tf,
+                           const datetime afterT, const double level,
+                           const int side) const
+   {
+      if(afterT <= 0 || level <= 0.0 || side == 0)
+         return(false);
+
+      int shAfter = iBarShift(sym, tf, afterT, false);
+      if(shAfter < 0)
+         shAfter = iBarShift(sym, tf, afterT, true);
+      if(shAfter < 0)
+         return(false);
+
+      for(int sh = shAfter - 1; sh >= 0; sh--)
+      {
+         const double hi = iHigh(sym, tf, sh);
+         const double lo = iLow(sym, tf, sh);
+         if(DOLPriceTouches(hi, lo, level, side))
+            return(true);
+      }
+      return(false);
+   }
+
+   // Seed tip = C1 extreme / sweeper (kept). Move = London 1→2→3 rotate on tap.
    void UpdateDOL(const string sym, const ENUM_TIMEFRAMES tf)
    {
       const datetime c1t = m_bias.GetC1Time();
@@ -365,6 +432,8 @@ private:
          m_dol_side = 0;
          m_dol2 = 0.0;
          m_dol2_bar_t = 0;
+         m_dol3 = 0.0;
+         m_dol3_bar_t = 0;
          ClearDOL();
          return;
       }
@@ -378,38 +447,38 @@ private:
          return;
       }
 
-      // New C1 or side flip → reset ladder from current reach
-      if(c1t != m_dol_c1_time || side != m_dol_side)
+      // Bear: DOL1 = C1 low;  if a later candle sweeps/breaks that low,  DOL1 = that candle's low.
+      // Bull: DOL1 = C1 high; if a later candle sweeps/breaks that high, DOL1 = that candle's high.
+      const bool reset = (c1t != m_dol_c1_time || side != m_dol_side);
+      const bool deeper = (!reset && m_dol > 0.0 &&
+                           ((side < 0 && reach < m_dol) || (side > 0 && reach > m_dol)));
+      if(reset || deeper || m_dol <= 0.0)
       {
          m_dol_c1_time = c1t;
          m_dol_side = side;
          m_dol = reach;
          m_dol_bar_t = reachBarT;
-         m_dol2 = 0.0;
-         m_dol2_bar_t = 0;
-         if(!FindDOL2Weekly(sym, m_dol_bar_t, m_dol, side, m_dol2_bar_t, m_dol2))
-         {
-            m_dol2 = 0.0;
-            m_dol2_bar_t = 0;
-         }
+         DOLAdvanceTwoThreeFromOne(sym, side);
       }
 
-      // Price already at/through DOL1 → DOL1 takes DOL2's seat; DOL2 steps further.
+      // London move: tap @1 → 2→1, 3→2, new 3 (only bars after the DOL1 candle count).
       int guard = 0;
       while(guard++ < 64 &&
-            m_dol > 0.0 &&
-            DOLPriceTouches(reach, reach, m_dol, side) &&
-            m_dol2 > 0.0 && m_dol2_bar_t > 0)
+            m_dol > 0.0 && m_dol_bar_t > 0 &&
+            m_dol2 > 0.0 && m_dol2_bar_t > 0 &&
+            DOLTouchedAfterBar(sym, tf, m_dol_bar_t, m_dol, side))
       {
-         if(!PromoteDOLOnTouch(sym, side))
-            break;
+         DOLRotateMarks(sym, side);
       }
 
       if(m_dol2 <= 0.0)
          ClearDOL2Only();
+      if(m_dol3 <= 0.0)
+         ClearDOL3Only();
 
       DrawDOL(sym, tf);
       DrawDOL2(sym);
+      DrawDOL3(sym);
    }
 
    void DrawDOL(const string sym, const ENUM_TIMEFRAMES tf) const
@@ -510,6 +579,56 @@ private:
       ObjectMove(0, TURTLE_DOL2 + "_LBL", 0, tEnd, m_dol2);
       ObjectSetInteger(0, TURTLE_DOL2 + "_LBL", OBJPROP_COLOR, clr);
       ObjectSetString(0, TURTLE_DOL2 + "_LBL", OBJPROP_TEXT, "DOL2");
+   }
+
+   void DrawDOL3(const string sym) const
+   {
+      if(m_dol3 <= 0.0 || m_dol3_bar_t <= 0 || m_dol_side == 0)
+      {
+         ClearDOL3Only();
+         return;
+      }
+
+      const int sec = PeriodSeconds(PERIOD_W1);
+      if(sec <= 0)
+      {
+         ClearDOL3Only();
+         return;
+      }
+
+      const datetime t0 = m_dol3_bar_t;
+      const datetime tEnd = t0 + (datetime)sec;
+      const color clr = (m_dol_side < 0 ? clrOrangeRed : clrLime);
+
+      if(ObjectFind(0, TURTLE_DOL3) < 0)
+      {
+         ObjectCreate(0, TURTLE_DOL3, OBJ_TREND, 0, t0, m_dol3, tEnd, m_dol3);
+         ObjectSetInteger(0, TURTLE_DOL3, OBJPROP_RAY_LEFT, false);
+         ObjectSetInteger(0, TURTLE_DOL3, OBJPROP_RAY_RIGHT, false);
+         ObjectSetInteger(0, TURTLE_DOL3, OBJPROP_SELECTABLE, false);
+         ObjectSetInteger(0, TURTLE_DOL3, OBJPROP_HIDDEN, true);
+         ObjectSetInteger(0, TURTLE_DOL3, OBJPROP_BACK, true);
+         ObjectSetString(0, TURTLE_DOL3, OBJPROP_TEXT, "DOL3");
+      }
+      ObjectSetInteger(0, TURTLE_DOL3, OBJPROP_COLOR, clr);
+      ObjectSetInteger(0, TURTLE_DOL3, OBJPROP_WIDTH, 2);
+      ObjectSetInteger(0, TURTLE_DOL3, OBJPROP_STYLE, STYLE_SOLID);
+      ObjectSetInteger(0, TURTLE_DOL3, OBJPROP_RAY_RIGHT, false);
+      ObjectMove(0, TURTLE_DOL3, 0, t0, m_dol3);
+      ObjectMove(0, TURTLE_DOL3, 1, tEnd, m_dol3);
+
+      if(ObjectFind(0, TURTLE_DOL3 + "_LBL") < 0)
+      {
+         ObjectCreate(0, TURTLE_DOL3 + "_LBL", OBJ_TEXT, 0, tEnd, m_dol3);
+         ObjectSetInteger(0, TURTLE_DOL3 + "_LBL", OBJPROP_SELECTABLE, false);
+         ObjectSetInteger(0, TURTLE_DOL3 + "_LBL", OBJPROP_HIDDEN, true);
+         ObjectSetString(0, TURTLE_DOL3 + "_LBL", OBJPROP_FONT, "Arial");
+         ObjectSetInteger(0, TURTLE_DOL3 + "_LBL", OBJPROP_FONTSIZE, 9);
+         ObjectSetInteger(0, TURTLE_DOL3 + "_LBL", OBJPROP_ANCHOR, ANCHOR_LEFT);
+      }
+      ObjectMove(0, TURTLE_DOL3 + "_LBL", 0, tEnd, m_dol3);
+      ObjectSetInteger(0, TURTLE_DOL3 + "_LBL", OBJPROP_COLOR, clr);
+      ObjectSetString(0, TURTLE_DOL3 + "_LBL", OBJPROP_TEXT, "DOL3");
    }
 
    void SyncCtx(STurtleContext &ctx)
@@ -639,6 +758,8 @@ public:
       m_dol_side = 0;
       m_dol2 = 0.0;
       m_dol2_bar_t = 0;
+      m_dol3 = 0.0;
+      m_dol3_bar_t = 0;
       m_drawVisuals = true;
    }
 
@@ -656,6 +777,8 @@ public:
       m_dol_side = 0;
       m_dol2 = 0.0;
       m_dol2_bar_t = 0;
+      m_dol3 = 0.0;
+      m_dol3_bar_t = 0;
       if(m_drawVisuals)
       {
          ClearCandleLabels();

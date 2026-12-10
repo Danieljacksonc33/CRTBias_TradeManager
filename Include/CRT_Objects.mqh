@@ -9,6 +9,7 @@
 #include "CRT_Sheet.mqh"
 #include "CRT_XmlLog.mqh"
 #include "CRT_Entry.mqh"
+#include "CRT_News.mqh"     // Economic Calendar HIGH / red-folder
 #include "CRT_ModelOne.mqh" // Model One: London / LondonBreak / NewYork sessions
 // CRT_LiqTap removed — morning pine/LiqTap work wiped; start clean.
 
@@ -476,6 +477,7 @@ public:
          Engine.StartScan();
 
       CRT_AlertInit(Engine.Watch, Engine.Cfg, SweepTolerancePoints, KeyLevelTolerancePoints);
+      CRT_NewsInit();
       CRT_XmlInit();
       CRT_BarCountdownUpdate();
       CRT_QtoUpdate(true);
@@ -502,6 +504,7 @@ public:
       WipeZigzagResiduals();
       ModelOne.Delete();
       TurtleBias.Delete();
+      CRT_NewsDeinit();
       CRT_AlertDeinit();
       CRT_XmlDeinit();
       CF_BallDeinit();
@@ -532,6 +535,7 @@ public:
       CRT_QtoUpdate();
       ModelOne.Update(_Symbol, TurtleBias.BiasDir(), TurtleBias.RetBiasDir());
       CRT_AlertOnTimer(Engine.Watch, Engine.Cfg, SweepTolerancePoints, KeyLevelTolerancePoints);
+      CRT_NewsOnTimer(Engine.Watch);
       CRT_XmlHeartbeat();
 
       if(Engine.ScanAt >= 0)
@@ -571,6 +575,7 @@ public:
       ModelOne.Update(_Symbol, TurtleBias.BiasDir(), TurtleBias.RetBiasDir());
       // Tick-driven bias alert — catch H3+ close within ~1s, not after a 10s poll.
       CRT_AlertOnTimer(Engine.Watch, Engine.Cfg, SweepTolerancePoints, KeyLevelTolerancePoints);
+      CRT_NewsOnTimer(Engine.Watch);
 
       if(InpCancelPendingOnBiasLoss && InpMTAEnable && OrdersTotal() > 0)
       {
