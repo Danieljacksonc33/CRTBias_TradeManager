@@ -1,9 +1,13 @@
-# CRTBias Trade Manager — Feature Checklist (Sandbox)
+# CRTBias Trade Manager — Feature Checklist
 
-> Full product story, entry rules, and status tables live in **[ROADMAP.md](ROADMAP.md)**.  
-> This file is the quick checkbox list. Keep both in sync when you push.
+> Full product story and status: **[ROADMAP.md](ROADMAP.md)**
 
-**Sandbox for:** [Toto / Turtle-EA](https://github.com/Danieljacksonc33/Turtle-EA)
+**Role:** Test / build for [Turtle-EA](https://github.com/Danieljacksonc33/Turtle-EA)  
+**Scratch:** local Sandbox (not GitHub)
+
+```
+Sandbox (try) → CRT (test) → Turtle (EA)
+```
 
 Legend: `[x]` done · `[~]` partial · `[ ]` not done
 
@@ -20,7 +24,7 @@ Legend: `[x]` done · `[~]` partial · `[ ]` not done
 
 ## Checklist
 
-### Done in sandbox
+### Done in CRT
 - [x] Bias + Ret + take alignment
 - [x] DOL ladder
 - [x] Entry 1 — CRT / CISD
@@ -30,16 +34,17 @@ Legend: `[x]` done · `[~]` partial · `[ ]` not done
 - [x] Spread
 - [x] Session shades
 - [x] True open drawing
-- [x] London 0:45 CST + levels 1/2/3
+- [x] London 0:45 CST + levels 1/2/3 (v3.09: H4 break, engulf override, M1 line, 7:00 CST cutoff; side from Bias/Ret only)
 - [x] Multi-pair scan / dashboard
 - [x] Alerts (CRT + news)
+- [x] Take gate: Bias or Ret only; both Waiting → no take
 
 ### Remaining
-- [ ] Entry 2 — tap 1/2/3 + quarterly + session; TP = weekly DOL
+- [ ] Entry 2 — tap 1/2/3 + quarterly + session; TP = weekly DOL (marks ready; trade path not wired)
 - [ ] Session hard take gate
 - [ ] True open hard entry filter
 - [ ] SMT divergence
-- [ ] Port proven modules → Toto
+- [ ] Port proven modules → Turtle
 
 ---
 
@@ -48,6 +53,6 @@ Legend: `[x]` done · `[~]` partial · `[ ]` not done
 1. **Entry 2** (highest priority)  
 2. Hard gates: session + true open on Entry 1 and 2  
 3. SMT  
-4. Port → Toto · tick [ROADMAP.md](ROADMAP.md) · push  
+4. Port → Turtle · tick [ROADMAP.md](ROADMAP.md) · push  
 
 *Updated: 2026-12-11*

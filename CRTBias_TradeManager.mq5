@@ -3,7 +3,7 @@
 //+------------------------------------------------------------------+
 #property copyright "CRTBias+Trademanager"
 #property link      ""
-#property version   "3.07"
+#property version   "3.09"
 #property description "CRTBias+Trademanager — CRT bias + manual trade manager"
 
 #include "Include/CRT_Types.mqh"

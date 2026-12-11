@@ -1,37 +1,41 @@
 //+------------------------------------------------------------------+
-//| CRT_ModelOne.mqh — Model One entry                               |
-//| Three sessions (same pattern, separate methods):                 |
-//|   1) LondonSession      — 2 AM / 3 AM (London)                   |
-//|   2) LondonBreakSession — London break                           |
-//|   3) NewYorkSession     — New York                               |
-//| LondonSession: 0:45 CST; H4 1 at/beyond M15; confirm→red.        |
-//| Fail (tap @1, next M15 no engulf) → rotate 2→1, 3→2, new 3       |
-//| until confirm or 03:59 NY; then lines hold until next day.       |
+//| CRT_ModelOne.mqh — London 0:45 CST gold + H4 1/2/3 + M1 confirm  |
+//| Side ONLY from Turtle Bias / Ret Bias (LondonBiasSide).          |
+//| Cutoff 7:00 CST. Engulf = close beyond tap extreme.              |
+//| H4 break-while-waiting + H4 override on engulf. No HUD.          |
 //+------------------------------------------------------------------+
 #ifndef CRT_MODEL_ONE_MQH
 #define CRT_MODEL_ONE_MQH
 
+input group "=== CRT Model One (London 1/2/3) ==="
+input bool  InpCRT_M1_ShowGold   = true;                 // showGold — 0:45 CST gold box
+input bool  InpCRT_M1_DoRotate   = true;                 // doRotate — fail/rotate + H4 breaks
+input int   InpCRT_M1_H4Lookback = 64;                   // h4Lookback (8..128)
+input color InpCRT_M1_ClrGoldBox = C'255,165,0';         // clrGoldBox (orange; fill soft)
+input color InpCRT_M1_ClrLive    = clrLime;              // clrLive
+input color InpCRT_M1_ClrLocked  = clrRed;               // clrLocked — confirmed level 1
+input color InpCRT_M1_ClrConfirm = clrDodgerBlue;        // clrConfirm — M1 line
+
 #define CRT_M1_LON_BOX   "CRT_M1_LON_BOX"
 #define CRT_M1_LON_LBL   "CRT_M1_LON_LBL"
-#define CRT_M1_LON_PTR   "CRT_M1_LON_PTR"
 #define CRT_M1_LON_HIGH1 "CRT_M1_LON_HIGH1"
 #define CRT_M1_LON_HIL1  "CRT_M1_LON_HIL1"
 #define CRT_M1_LON_HIGH2 "CRT_M1_LON_HIGH2"
 #define CRT_M1_LON_HIL2  "CRT_M1_LON_HIL2"
 #define CRT_M1_LON_HIGH3 "CRT_M1_LON_HIGH3"
 #define CRT_M1_LON_HIL3  "CRT_M1_LON_HIL3"
+#define CRT_M1_LON_M1    "CRT_M1_LON_M1"
+#define CRT_M1_LON_M1L   "CRT_M1_LON_M1L"
 
 class CCRTModelOne
 {
 private:
    string   m_symbol;
 
-   // London session mark state (gold candle)
    datetime m_lonBarT;
    double   m_lonBarHigh;
    double   m_lonBarLow;
 
-   // H4 1 = closed before gold M15; 2/3 = older closed, more extreme than prior
    datetime m_lonH4_1T;
    double   m_lonH4_1High;
    datetime m_lonH4_2T;
@@ -39,30 +43,33 @@ private:
    datetime m_lonH4_3T;
    double   m_lonH4_3High;
 
-   // Dynamic fail/rotate state (rebuilt from M15 history each Update)
    int      m_lonSide;
-   bool     m_lonConfirmed;   // tap @1 + next M15 engulfed → setup locked
-   bool     m_lonFrozen;      // confirmed OR past 03:59 NY — no more rotation
-   datetime m_lonTouchT;      // M15 open that tapped current level 1
+   bool     m_lonConfirmed;
+   bool     m_lonFrozen;
+   datetime m_lonTouchT;
+
+   datetime m_confirmTouchT;
+   double   m_confirmM1Price;
+   datetime m_confirmBarT;
+
+   // History arrays (oldest → newest), rebuilt each Update
+   double   m_h4Hi[];
+   double   m_h4Lo[];
+   double   m_h4Cl[];
+   datetime m_h4Ot[];
+   datetime m_h4Ct[];
+   int      m_h4N;
+
+   double   m_m15O[];
+   double   m_m15H[];
+   double   m_m15L[];
+   double   m_m15C[];
+   datetime m_m15T[];
+   int      m_m15N;
 
    int CentralOff(const datetime utc) const
    {
       return(CRT_CentralIsDaylight(utc) ? -5 * 3600 : -6 * 3600);
-   }
-
-   // America/New_York DST (US rules; MQL5 has no IANA tz database).
-   bool EasternIsDaylight(const datetime utc) const
-   {
-      MqlDateTime g;
-      TimeToStruct(utc, g);
-      const datetime startUtc = CRT_CalTime(g.year, 3, CRT_NthSunday(g.year, 3, 2), 7);
-      const datetime endUtc   = CRT_CalTime(g.year, 11, CRT_NthSunday(g.year, 11, 1), 6);
-      return(utc >= startUtc && utc < endUtc);
-   }
-
-   int EasternOff(const datetime utc) const
-   {
-      return(EasternIsDaylight(utc) ? -4 * 3600 : -5 * 3600);
    }
 
    datetime UtcToBroker(const datetime utc) const
@@ -70,133 +77,353 @@ private:
       return(utc + (TimeCurrent() - TimeGMT()));
    }
 
-   // NY wall clock → UTC for that Eastern calendar day (DST-safe double pass).
-   datetime NyWallUtcForDay(const datetime utcAny, const int hour, const int minute) const
+   int H4Lookback() const
    {
-      MqlDateTime w;
-      TimeToStruct(utcAny + EasternOff(utcAny), w);
-      datetime guess = CRT_CalTime(w.year, w.mon, w.day, hour) + minute * 60
-                       - EasternOff(utcAny);
-      guess = CRT_CalTime(w.year, w.mon, w.day, hour) + minute * 60
-              - EasternOff(guess);
-      return(guess);
+      int n = InpCRT_M1_H4Lookback;
+      if(n < 8)  n = 8;
+      if(n > 128) n = 128;
+      return(n);
    }
 
-   // 03:59 New York — London search cutoff for this gold session day.
-   datetime LondonNyCutoffUtc(const datetime goldBrokerT) const
+   bool IsGoldM15Broker(const datetime brokerT) const
+   {
+      if(brokerT <= 0)
+         return(false);
+      const datetime utc = CRT_BrokerToUtc(brokerT);
+      MqlDateTime c;
+      TimeToStruct(utc + CentralOff(utc), c);
+      return(c.hour == 0 && c.min == 45);
+   }
+
+   // 7:00 America/Chicago on gold's Central calendar day → broker time.
+   datetime CstCutoffBroker(const datetime goldBrokerT) const
    {
       const datetime goldUtc = CRT_BrokerToUtc(goldBrokerT);
-      return(NyWallUtcForDay(goldUtc, 3, 59));
-   }
-
-   datetime LatestMidnightUtc() const
-   {
-      const datetime utcNow = TimeGMT();
-      int off = CentralOff(utcNow);
-      MqlDateTime w;
-      TimeToStruct(utcNow + off, w);
-      datetime utcMid = utcNow - (datetime)(w.hour * 3600 + w.min * 60 + w.sec);
-
-      const int offMid = CentralOff(utcMid);
-      if(offMid != off)
-      {
-         TimeToStruct(utcNow + offMid, w);
-         utcMid = utcNow - (datetime)(w.hour * 3600 + w.min * 60 + w.sec);
-      }
-
-      TimeToStruct(utcMid + CentralOff(utcMid), w);
-      if(w.hour != 0 || w.min != 0 || w.sec != 0)
-         utcMid -= (datetime)(w.hour * 3600 + w.min * 60 + w.sec);
-
-      return(utcMid);
-   }
-
-   // Today's Central 12:45 AM as UTC (London formative mark). Before that → yesterday.
-   datetime LondonTarget1245Utc() const
-   {
-      datetime utcMid = LatestMidnightUtc();
-      datetime utc1245 = utcMid + 45 * 60;
-
       MqlDateTime c;
-      TimeToStruct(utc1245 + CentralOff(utc1245), c);
-      if(c.hour != 0 || c.min != 45)
-         utc1245 = utcMid + 45 * 60;
-
-      if(TimeGMT() < utc1245)
-      {
-         utcMid -= 86400;
-         TimeToStruct(utcMid + CentralOff(utcMid), c);
-         if(c.hour != 0 || c.min != 0 || c.sec != 0)
-            utcMid -= (datetime)(c.hour * 3600 + c.min * 60 + c.sec);
-         utc1245 = utcMid + 45 * 60;
-      }
-      return(utc1245);
+      TimeToStruct(goldUtc + CentralOff(goldUtc), c);
+      datetime guess = CRT_CalTime(c.year, c.mon, c.day, 7) - CentralOff(goldUtc);
+      guess = CRT_CalTime(c.year, c.mon, c.day, 7) - CentralOff(guess);
+      return(UtcToBroker(guess));
    }
 
-   int LondonFind1245Shift() const
+   void BuildH4History()
    {
-      if(m_symbol == "" || !SymbolSelect(m_symbol, true))
-         return(-1);
+      m_h4N = 0;
+      ArrayResize(m_h4Hi, 0);
+      ArrayResize(m_h4Lo, 0);
+      ArrayResize(m_h4Cl, 0);
+      ArrayResize(m_h4Ot, 0);
+      ArrayResize(m_h4Ct, 0);
+      if(m_symbol == "")
+         return;
 
-      const datetime utcTarget = LondonTarget1245Utc();
-      const datetime brokerT = UtcToBroker(utcTarget);
-
+      SymbolSelect(m_symbol, true);
       double dummy[];
-      CopyClose(m_symbol, PERIOD_M15, 0, 160, dummy);
+      CopyClose(m_symbol, PERIOD_H4, 0, H4Lookback() + 2, dummy);
 
-      MqlDateTime want;
-      TimeToStruct(utcTarget + CentralOff(utcTarget), want);
+      const int sec = PeriodSeconds(PERIOD_H4);
+      if(sec <= 0)
+         return;
+      const int bars = iBars(m_symbol, PERIOD_H4);
+      const int lim = MathMin(bars - 1, H4Lookback());
+      const datetime now = TimeCurrent();
 
-      int sh = iBarShift(m_symbol, PERIOD_M15, brokerT, false);
-      if(sh >= 0)
+      // Push oldest → newest (sh = lim … 1)
+      for(int sh = lim; sh >= 1; sh--)
       {
-         const datetime tBar = iTime(m_symbol, PERIOD_M15, sh);
-         if(tBar > 0)
+         const datetime ot = iTime(m_symbol, PERIOD_H4, sh);
+         if(ot <= 0)
+            continue;
+         const datetime ct = ot + (datetime)sec;
+         if(now < ct)
+            continue; // forming only
+         const double hi = iHigh(m_symbol, PERIOD_H4, sh);
+         const double lo = iLow(m_symbol, PERIOD_H4, sh);
+         const double cl = iClose(m_symbol, PERIOD_H4, sh);
+         if(hi <= 0.0 || lo <= 0.0)
+            continue;
+
+         const int n = m_h4N;
+         ArrayResize(m_h4Hi, n + 1);
+         ArrayResize(m_h4Lo, n + 1);
+         ArrayResize(m_h4Cl, n + 1);
+         ArrayResize(m_h4Ot, n + 1);
+         ArrayResize(m_h4Ct, n + 1);
+         m_h4Hi[n] = hi;
+         m_h4Lo[n] = lo;
+         m_h4Cl[n] = cl;
+         m_h4Ot[n] = ot;
+         m_h4Ct[n] = ct;
+         m_h4N = n + 1;
+      }
+   }
+
+   void BuildM15History()
+   {
+      m_m15N = 0;
+      ArrayResize(m_m15O, 0);
+      ArrayResize(m_m15H, 0);
+      ArrayResize(m_m15L, 0);
+      ArrayResize(m_m15C, 0);
+      ArrayResize(m_m15T, 0);
+      if(m_symbol == "")
+         return;
+
+      SymbolSelect(m_symbol, true);
+      double dummy[];
+      CopyClose(m_symbol, PERIOD_M15, 0, 100, dummy);
+
+      const int sec = PeriodSeconds(PERIOD_M15);
+      if(sec <= 0)
+         return;
+      const int bars = iBars(m_symbol, PERIOD_M15);
+      const int lim = MathMin(bars - 1, 96);
+      const datetime now = TimeCurrent();
+
+      for(int sh = lim; sh >= 1; sh--)
+      {
+         const datetime ot = iTime(m_symbol, PERIOD_M15, sh);
+         if(ot <= 0)
+            continue;
+         const datetime ct = ot + (datetime)sec;
+         if(now < ct)
+            continue;
+         const double o = iOpen(m_symbol, PERIOD_M15, sh);
+         const double h = iHigh(m_symbol, PERIOD_M15, sh);
+         const double l = iLow(m_symbol, PERIOD_M15, sh);
+         const double c = iClose(m_symbol, PERIOD_M15, sh);
+         if(h <= 0.0 || l <= 0.0)
+            continue;
+
+         const int n = m_m15N;
+         ArrayResize(m_m15O, n + 1);
+         ArrayResize(m_m15H, n + 1);
+         ArrayResize(m_m15L, n + 1);
+         ArrayResize(m_m15C, n + 1);
+         ArrayResize(m_m15T, n + 1);
+         m_m15O[n] = o;
+         m_m15H[n] = h;
+         m_m15L[n] = l;
+         m_m15C[n] = c;
+         m_m15T[n] = ot;
+         m_m15N = n + 1;
+      }
+   }
+
+   // f1 — newest→oldest; ct <= goldOpen
+   bool F1(const datetime goldOpen, const double goldExt, const int sd,
+           datetime &outOt, double &outPx) const
+   {
+      outOt = 0;
+      outPx = 0.0;
+      if(goldOpen <= 0 || goldExt <= 0.0 || sd == 0 || m_h4N <= 0)
+         return(false);
+      for(int i = m_h4N - 1; i >= 0; i--)
+      {
+         if(m_h4Ct[i] > goldOpen)
+            continue;
+         if(sd > 0)
          {
-            const datetime utcBar = CRT_BrokerToUtc(tBar);
-            MqlDateTime c;
-            TimeToStruct(utcBar + CentralOff(utcBar), c);
-            if(c.year == want.year && c.mon == want.mon && c.day == want.day &&
-               c.hour == 0 && c.min == 45)
-               return(sh);
+            if(m_h4Lo[i] > 0.0 && m_h4Lo[i] <= goldExt)
+            {
+               outOt = m_h4Ot[i];
+               outPx = m_h4Lo[i];
+               return(true);
+            }
+         }
+         else
+         {
+            if(m_h4Hi[i] > 0.0 && m_h4Hi[i] >= goldExt)
+            {
+               outOt = m_h4Ot[i];
+               outPx = m_h4Hi[i];
+               return(true);
+            }
          }
       }
-
-      const int bars = iBars(m_symbol, PERIOD_M15);
-      const int lim = MathMin(bars - 1, 160);
-      for(int i = 0; i <= lim; i++)
-      {
-         const datetime t = iTime(m_symbol, PERIOD_M15, i);
-         if(t <= 0)
-            continue;
-         const datetime utc = CRT_BrokerToUtc(t);
-         MqlDateTime c;
-         TimeToStruct(utc + CentralOff(utc), c);
-         if(c.year == want.year && c.mon == want.mon && c.day == want.day &&
-            c.hour == 0 && c.min == 45)
-            return(i);
-      }
-      return(-1);
+      return(false);
    }
 
-   void LondonClearCircle() const
+   // fNext — ot < prevOt && ct <= prevOt
+   bool FNext(const datetime prevOt, const double prevExt, const int sd,
+              datetime &outOt, double &outPx) const
+   {
+      outOt = 0;
+      outPx = 0.0;
+      if(prevOt <= 0 || prevExt <= 0.0 || sd == 0 || m_h4N <= 0)
+         return(false);
+      for(int i = m_h4N - 1; i >= 0; i--)
+      {
+         if(!(m_h4Ot[i] < prevOt && m_h4Ct[i] <= prevOt))
+            continue;
+         if(sd > 0)
+         {
+            if(m_h4Lo[i] < prevExt)
+            {
+               outOt = m_h4Ot[i];
+               outPx = m_h4Lo[i];
+               return(true);
+            }
+         }
+         else
+         {
+            if(m_h4Hi[i] > prevExt)
+            {
+               outOt = m_h4Ot[i];
+               outPx = m_h4Hi[i];
+               return(true);
+            }
+         }
+      }
+      return(false);
+   }
+
+   datetime H4End(const datetime ot) const
+   {
+      if(ot <= 0)
+         return(0);
+      for(int i = 0; i < m_h4N; i++)
+      {
+         if(m_h4Ot[i] == ot)
+            return(m_h4Ct[i]);
+      }
+      return(ot + 4 * 3600);
+   }
+
+   bool Touches(const double h, const double l, const double level, const int sd) const
+   {
+      if(level <= 0.0 || sd == 0)
+         return(false);
+      if(sd < 0)
+         return(h >= level);
+      return(l <= level);
+   }
+
+   // Pine: sd<0 ? c<tL : c>tH  (close beyond tap extreme)
+   bool Engulfs(const double /*o*/, const double c, const double /*h*/, const double /*l*/,
+                const double tH, const double tL, const int sd) const
+   {
+      if(tH <= 0.0 || tL <= 0.0 || sd == 0)
+         return(false);
+      if(sd < 0)
+         return(c < tL);
+      return(c > tH);
+   }
+
+   void ClearDrawObjects() const
    {
       ObjectDelete(0, CRT_M1_LON_BOX);
       ObjectDelete(0, CRT_M1_LON_LBL);
-      ObjectDelete(0, CRT_M1_LON_PTR);
       ObjectDelete(0, CRT_M1_LON_HIGH1);
       ObjectDelete(0, CRT_M1_LON_HIL1);
       ObjectDelete(0, CRT_M1_LON_HIGH2);
       ObjectDelete(0, CRT_M1_LON_HIL2);
       ObjectDelete(0, CRT_M1_LON_HIGH3);
       ObjectDelete(0, CRT_M1_LON_HIL3);
-      // Prior names
+      ObjectDelete(0, CRT_M1_LON_M1);
+      ObjectDelete(0, CRT_M1_LON_M1L);
+      ObjectDelete(0, "CRT_M1_LON_PTR");
       ObjectDelete(0, "CRT_M1_LON_HIGH");
       ObjectDelete(0, "CRT_M1_LON_HIL");
-      ObjectDelete(0, "CRT_M1_1245_BOX");
-      ObjectDelete(0, "CRT_M1_1245_LBL");
-      ObjectDelete(0, "CRT_M15_1245_BOX");
-      ObjectDelete(0, "CRT_M15_1245_LBL");
+   }
+
+   void DrawTrend(const string lineName, const string lblName,
+                  const datetime t0, const datetime t1, const double px,
+                  const string tag, const color clr, const int width) const
+   {
+      if(t0 <= 0 || t1 <= t0 || px <= 0.0)
+      {
+         ObjectDelete(0, lineName);
+         ObjectDelete(0, lblName);
+         return;
+      }
+      if(ObjectFind(0, lineName) < 0)
+      {
+         ObjectCreate(0, lineName, OBJ_TREND, 0, t0, px, t1, px);
+         ObjectSetInteger(0, lineName, OBJPROP_SELECTABLE, false);
+         ObjectSetInteger(0, lineName, OBJPROP_HIDDEN, true);
+         ObjectSetInteger(0, lineName, OBJPROP_RAY_RIGHT, false);
+         ObjectSetInteger(0, lineName, OBJPROP_BACK, false);
+         ObjectSetInteger(0, lineName, OBJPROP_STYLE, STYLE_SOLID);
+         ObjectSetInteger(0, lineName, OBJPROP_ZORDER, 10);
+         ObjectSetInteger(0, lineName, OBJPROP_TIMEFRAMES, OBJ_ALL_PERIODS);
+      }
+      ObjectMove(0, lineName, 0, t0, px);
+      ObjectMove(0, lineName, 1, t1, px);
+      ObjectSetInteger(0, lineName, OBJPROP_COLOR, clr);
+      ObjectSetInteger(0, lineName, OBJPROP_WIDTH, width);
+      ObjectSetInteger(0, lineName, OBJPROP_RAY_RIGHT, false);
+
+      if(tag != "")
+      {
+         if(ObjectFind(0, lblName) < 0)
+         {
+            ObjectCreate(0, lblName, OBJ_TEXT, 0, t0, px);
+            ObjectSetInteger(0, lblName, OBJPROP_SELECTABLE, false);
+            ObjectSetInteger(0, lblName, OBJPROP_HIDDEN, true);
+            ObjectSetString(0, lblName, OBJPROP_FONT, "Arial");
+            ObjectSetInteger(0, lblName, OBJPROP_FONTSIZE, 9);
+            ObjectSetInteger(0, lblName, OBJPROP_ANCHOR, ANCHOR_LEFT_LOWER);
+            ObjectSetInteger(0, lblName, OBJPROP_ZORDER, 11);
+            ObjectSetInteger(0, lblName, OBJPROP_TIMEFRAMES, OBJ_ALL_PERIODS);
+         }
+         ObjectMove(0, lblName, 0, t0, px);
+         ObjectSetString(0, lblName, OBJPROP_TEXT, tag);
+         ObjectSetInteger(0, lblName, OBJPROP_COLOR, clr);
+      }
+      else
+         ObjectDelete(0, lblName);
+   }
+
+   void DrawGoldBox(const datetime gT, const double gH, const double gL) const
+   {
+      if(!InpCRT_M1_ShowGold || gT <= 0 || gH <= 0.0 || gL <= 0.0)
+      {
+         ObjectDelete(0, CRT_M1_LON_BOX);
+         ObjectDelete(0, CRT_M1_LON_LBL);
+         return;
+      }
+      const datetime gEnd = gT + 15 * 60;
+      if(ObjectFind(0, CRT_M1_LON_BOX) < 0)
+      {
+         ObjectCreate(0, CRT_M1_LON_BOX, OBJ_RECTANGLE, 0, gT, gH, gEnd, gL);
+         ObjectSetInteger(0, CRT_M1_LON_BOX, OBJPROP_SELECTABLE, false);
+         ObjectSetInteger(0, CRT_M1_LON_BOX, OBJPROP_HIDDEN, true);
+         ObjectSetInteger(0, CRT_M1_LON_BOX, OBJPROP_BACK, true);
+         ObjectSetInteger(0, CRT_M1_LON_BOX, OBJPROP_FILL, true);
+         ObjectSetInteger(0, CRT_M1_LON_BOX, OBJPROP_STYLE, STYLE_SOLID);
+         ObjectSetInteger(0, CRT_M1_LON_BOX, OBJPROP_ZORDER, 8);
+         ObjectSetInteger(0, CRT_M1_LON_BOX, OBJPROP_TIMEFRAMES, OBJ_ALL_PERIODS);
+      }
+      ObjectMove(0, CRT_M1_LON_BOX, 0, gT, gH);
+      ObjectMove(0, CRT_M1_LON_BOX, 1, gEnd, gL);
+      ObjectSetInteger(0, CRT_M1_LON_BOX, OBJPROP_COLOR, clrOrange);
+      ObjectSetInteger(0, CRT_M1_LON_BOX, OBJPROP_BGCOLOR, InpCRT_M1_ClrGoldBox);
+      ObjectSetInteger(0, CRT_M1_LON_BOX, OBJPROP_WIDTH, 2);
+      ObjectSetInteger(0, CRT_M1_LON_BOX, OBJPROP_FILL, true);
+
+      // Pine: label at gT+450000 ms (= 450 sec)
+      if(ObjectFind(0, CRT_M1_LON_LBL) < 0)
+      {
+         ObjectCreate(0, CRT_M1_LON_LBL, OBJ_TEXT, 0, gT + 450, gH);
+         ObjectSetInteger(0, CRT_M1_LON_LBL, OBJPROP_SELECTABLE, false);
+         ObjectSetInteger(0, CRT_M1_LON_LBL, OBJPROP_HIDDEN, true);
+         ObjectSetString(0, CRT_M1_LON_LBL, OBJPROP_FONT, "Arial");
+         ObjectSetInteger(0, CRT_M1_LON_LBL, OBJPROP_FONTSIZE, 8);
+         ObjectSetInteger(0, CRT_M1_LON_LBL, OBJPROP_ANCHOR, ANCHOR_LOWER);
+         ObjectSetInteger(0, CRT_M1_LON_LBL, OBJPROP_ZORDER, 9);
+         ObjectSetInteger(0, CRT_M1_LON_LBL, OBJPROP_TIMEFRAMES, OBJ_ALL_PERIODS);
+      }
+      ObjectMove(0, CRT_M1_LON_LBL, 0, gT + 450, gH);
+      ObjectSetString(0, CRT_M1_LON_LBL, OBJPROP_TEXT, "0:45 CST/CDT");
+      ObjectSetInteger(0, CRT_M1_LON_LBL, OBJPROP_COLOR, clrOrange);
+   }
+
+   void ResetConfirm()
+   {
+      m_confirmTouchT = 0;
+      m_confirmM1Price = 0.0;
+      m_confirmBarT = 0;
    }
 
    void LondonResetMarks()
@@ -211,284 +438,335 @@ private:
       m_lonConfirmed = false;
       m_lonFrozen = false;
       m_lonTouchT = 0;
+      ResetConfirm();
    }
 
-   // Nearest closed H4 BEFORE 0:45 CST that the M15 can sweep:
-   // bear → H4 high >= gold M15 high (same level or higher);
-   // bull → H4 low  <= gold M15 low  (same level or lower).
-   // 0:45 M15 must not sit beyond the H4 it will sweep.
-   int LondonFindH4SweepableBeforeGold(const datetime goldM15Open,
-                                       const double goldExt,
-                                       const int side) const
+   bool FindGold(datetime &gT, double &gH, double &gL) const
    {
-      if(goldM15Open <= 0 || goldExt <= 0.0 || side == 0 || m_symbol == "")
-         return(-1);
-
-      SymbolSelect(m_symbol, true);
-      double dummy[];
-      CopyClose(m_symbol, PERIOD_H4, 0, 64, dummy);
-
-      const int sec = PeriodSeconds(PERIOD_H4);
-      if(sec <= 0)
-         return(-1);
-
-      const int bars = iBars(m_symbol, PERIOD_H4);
-      const int lim = MathMin(bars - 1, 64);
-      for(int sh = 1; sh <= lim; sh++)
+      gT = 0;
+      gH = 0.0;
+      gL = 0.0;
+      // Prefer newest in closed history, then live M15 bar 0 if gold
+      for(int i = m_m15N - 1; i >= 0; i--)
       {
-         const datetime tOpen = iTime(m_symbol, PERIOD_H4, sh);
-         if(tOpen <= 0)
-            continue;
-         const datetime tClose = tOpen + (datetime)sec;
-         if(tClose > goldM15Open)
-            continue; // must already be closed before gold opened
-         if(TimeCurrent() < tClose)
-            continue;
-
-         if(side > 0)
+         if(IsGoldM15Broker(m_m15T[i]))
          {
-            const double lo = iLow(m_symbol, PERIOD_H4, sh);
-            if(lo > 0.0 && lo <= goldExt) // same level or further (lower)
-               return(sh);
-         }
-         else
-         {
-            const double hi = iHigh(m_symbol, PERIOD_H4, sh);
-            if(hi > 0.0 && hi >= goldExt) // same level or further (higher)
-               return(sh);
+            gT = m_m15T[i];
+            gH = m_m15H[i];
+            gL = m_m15L[i];
+            return(true);
          }
       }
-      return(-1);
+      const datetime t0 = iTime(m_symbol, PERIOD_M15, 0);
+      if(IsGoldM15Broker(t0))
+      {
+         gT = t0;
+         gH = iHigh(m_symbol, PERIOD_M15, 0);
+         gL = iLow(m_symbol, PERIOD_M15, 0);
+         return(gH > 0.0 && gL > 0.0);
+      }
+      // Also search a bit further on chart if arrays empty
+      const int bars = iBars(m_symbol, PERIOD_M15);
+      const int lim = MathMin(bars - 1, 160);
+      for(int sh = 0; sh <= lim; sh++)
+      {
+         const datetime t = iTime(m_symbol, PERIOD_M15, sh);
+         if(!IsGoldM15Broker(t))
+            continue;
+         gT = t;
+         gH = iHigh(m_symbol, PERIOD_M15, sh);
+         gL = iLow(m_symbol, PERIOD_M15, sh);
+         return(gH > 0.0 && gL > 0.0);
+      }
+      return(false);
    }
 
-   // Next older closed H4 before prevSh, more extreme than prevExt (same rule as 2→3).
-   // bull: older low < prevExt; bear: older high > prevExt.
-   int LondonFindH4NextExtreme(const int prevSh, const double prevExt, const int side) const
+   void RebuildTwoThree(const int sd, datetime &t1, double &x1,
+                        datetime &t2, double &x2, datetime &t3, double &x3) const
    {
-      if(prevSh < 1 || prevExt <= 0.0 || side == 0)
-         return(-1);
+      t2 = 0; x2 = 0.0; t3 = 0; x3 = 0.0;
+      FNext(t1, x1, sd, t2, x2);
+      FNext(t2, x2, sd, t3, x3);
+   }
 
-      const int sec = PeriodSeconds(PERIOD_H4);
-      if(sec <= 0)
-         return(-1);
+   void LondonRebuildLadder(const int side)
+   {
+      LondonResetMarks();
+      m_lonSide = side;
+      if(side == 0)
+         return;
 
-      const datetime prevOpen = iTime(m_symbol, PERIOD_H4, prevSh);
-      if(prevOpen <= 0)
-         return(-1);
+      datetime gT = 0;
+      double gH = 0.0, gL = 0.0;
+      if(!FindGold(gT, gH, gL))
+         return;
 
-      const int bars = iBars(m_symbol, PERIOD_H4);
-      const int lim = MathMin(bars - 1, 64);
-      for(int sh = prevSh + 1; sh <= lim; sh++)
+      m_lonBarT = gT;
+      m_lonBarHigh = gH;
+      m_lonBarLow = gL;
+
+      const double goldExt = (side > 0 ? gL : gH);
+      if(goldExt <= 0.0)
+         return;
+
+      datetime t1 = 0, t2 = 0, t3 = 0;
+      double x1 = 0.0, x2 = 0.0, x3 = 0.0;
+      if(!F1(gT, goldExt, side, t1, x1))
+         return;
+      FNext(t1, x1, side, t2, x2);
+      FNext(t2, x2, side, t3, x3);
+
+      bool confirmed = false;
+      bool frozen = false;
+      datetime touchT = 0;
+      datetime lastBreakTime = gT;
+      datetime confirmTouchT = 0;
+      double confirmM1Price = 0.0;
+      datetime confirmBarT = 0;
+      const datetime cutoff = CstCutoffBroker(gT);
+      const int m15Sec = 15 * 60;
+
+      if(InpCRT_M1_DoRotate && t1 > 0 && x1 > 0.0)
       {
-         const datetime tOpen = iTime(m_symbol, PERIOD_H4, sh);
-         if(tOpen <= 0)
-            continue;
-         const datetime tClose = tOpen + (datetime)sec;
-         if(tClose > prevOpen)
-            continue;
-         if(TimeCurrent() < tClose)
-            continue;
-
-         if(side > 0)
+         for(int i = 0; i < m_m15N; i++)
          {
-            const double lo = iLow(m_symbol, PERIOD_H4, sh);
-            if(lo < prevExt)
-               return(sh);
+            if(confirmed || frozen)
+               break;
+
+            const datetime barT = m_m15T[i];
+            if(barT < gT)
+               continue;
+            if(barT + (datetime)m15Sec > cutoff)
+               break;
+
+            const double bh = m_m15H[i];
+            const double bl = m_m15L[i];
+            const double bo = m_m15O[i];
+            const double bc = m_m15C[i];
+
+            // c) H4 BREAK WHILE WAITING (one break per M15 bar)
+            for(int h = 0; h < m_h4N; h++)
+            {
+               if(m_h4Ct[h] <= lastBreakTime)
+                  continue;
+               if(m_h4Ct[h] > barT + (datetime)m15Sec)
+                  continue;
+               const bool h4Breaks = (side < 0)
+                  ? (m_h4Cl[h] > x1 && m_h4Hi[h] > x1)
+                  : (m_h4Cl[h] < x1 && m_h4Lo[h] < x1);
+               if(!h4Breaks)
+                  continue;
+
+               t3 = t2; x3 = x2;
+               t2 = t1; x2 = x1;
+               t1 = m_h4Ot[h];
+               x1 = (side < 0 ? m_h4Hi[h] : m_h4Lo[h]);
+               touchT = 0;
+               lastBreakTime = m_h4Ct[h];
+               break; // one break per M15
+            }
+
+            // d) waiting for touch
+            if(touchT <= 0)
+            {
+               if(Touches(bh, bl, x1, side))
+                  touchT = barT;
+               continue;
+            }
+
+            // e)
+            if(barT <= touchT)
+               continue;
+
+            // f) toucher OHLC
+            double tH = 0.0, tL = 0.0;
+            bool foundTap = false;
+            for(int j = 0; j < m_m15N; j++)
+            {
+               if(m_m15T[j] == touchT)
+               {
+                  tH = m_m15H[j];
+                  tL = m_m15L[j];
+                  foundTap = true;
+                  break;
+               }
+            }
+            if(!foundTap)
+            {
+               touchT = 0;
+               continue;
+            }
+
+            // g) engulf?
+            if(Engulfs(bo, bc, bh, bl, tH, tL, side))
+            {
+               // H4 containing barT
+               double h4ClE = 0.0, h4HiE = 0.0, h4LoE = 0.0;
+               datetime h4CtE = 0, h4OtE = 0;
+               bool haveH4 = false;
+               for(int h = 0; h < m_h4N; h++)
+               {
+                  if(barT >= m_h4Ot[h] && barT < m_h4Ct[h])
+                  {
+                     h4ClE = m_h4Cl[h];
+                     h4HiE = m_h4Hi[h];
+                     h4LoE = m_h4Lo[h];
+                     h4CtE = m_h4Ct[h];
+                     h4OtE = m_h4Ot[h];
+                     haveH4 = true;
+                     break;
+                  }
+               }
+
+               const bool h4Inv = haveH4 && (side < 0 ? (h4ClE > x1) : (h4ClE < x1));
+               if(h4Inv)
+               {
+                  // VOID engulf — shift onto that H4
+                  t3 = t2; x3 = x2;
+                  t2 = t1; x2 = x1;
+                  t1 = h4OtE;
+                  x1 = (side < 0 ? h4HiE : h4LoE);
+                  touchT = 0;
+                  lastBreakTime = h4CtE;
+                  continue;
+               }
+
+               confirmed = true;
+               confirmTouchT = touchT;
+               confirmM1Price = (side < 0 ? tL : tH);
+               confirmBarT = barT;
+               RebuildTwoThree(side, t1, x1, t2, x2, t3, x3);
+               break;
+            }
+
+            // h) else if touches level 2 → promote 2→1 (fail rotate)
+            if(x2 > 0.0 && Touches(bh, bl, x2, side))
+            {
+               if(t2 <= 0 || x2 <= 0.0)
+               {
+                  t1 = 0; x1 = 0.0;
+                  t2 = 0; x2 = 0.0;
+                  t3 = 0; x3 = 0.0;
+                  frozen = true;
+                  break;
+               }
+               t1 = t2; x1 = x2;
+               t2 = t3; x2 = x3;
+               RebuildTwoThree(side, t1, x1, t2, x2, t3, x3);
+               touchT = barT;
+               continue;
+            }
          }
-         else
+      }
+
+      m_lonH4_1T = t1;
+      m_lonH4_1High = x1;
+      m_lonH4_2T = t2;
+      m_lonH4_2High = x2;
+      m_lonH4_3T = t3;
+      m_lonH4_3High = x3;
+      m_lonConfirmed = confirmed;
+      m_lonFrozen = frozen || confirmed;
+      m_lonTouchT = touchT;
+      m_confirmTouchT = confirmTouchT;
+      m_confirmM1Price = confirmM1Price;
+      m_confirmBarT = confirmBarT;
+   }
+
+   void LondonDrawAll(const int side) const
+   {
+      ClearDrawObjects();
+      if(side == 0)
+         return;
+
+      if(m_lonBarT > 0)
+         DrawGoldBox(m_lonBarT, m_lonBarHigh, m_lonBarLow);
+
+      // Level 1: extend h4End + 4h
+      if(m_lonH4_1T > 0 && m_lonH4_1High > 0.0)
+      {
+         const datetime e1 = H4End(m_lonH4_1T) + 4 * 3600;
+         const color c1 = (m_lonConfirmed ? InpCRT_M1_ClrLocked : InpCRT_M1_ClrLive);
+         const int w1 = (m_lonConfirmed ? 3 : 2);
+         DrawTrend(CRT_M1_LON_HIGH1, CRT_M1_LON_HIL1,
+                   m_lonH4_1T, e1, m_lonH4_1High, "1", c1, w1);
+      }
+
+      if(m_lonH4_2T > 0 && m_lonH4_2High > 0.0)
+      {
+         const datetime e2 = H4End(m_lonH4_2T);
+         DrawTrend(CRT_M1_LON_HIGH2, CRT_M1_LON_HIL2,
+                   m_lonH4_2T, e2, m_lonH4_2High, "2", InpCRT_M1_ClrLive, 2);
+      }
+
+      if(m_lonH4_3T > 0 && m_lonH4_3High > 0.0)
+      {
+         const datetime e3 = H4End(m_lonH4_3T);
+         DrawTrend(CRT_M1_LON_HIGH3, CRT_M1_LON_HIL3,
+                   m_lonH4_3T, e3, m_lonH4_3High, "3", InpCRT_M1_ClrLive, 2);
+      }
+
+      // M1 confirm line (blue) — label only "M1" at end
+      if(m_lonConfirmed && m_confirmTouchT > 0 && m_confirmBarT > 0 && m_confirmM1Price > 0.0)
+      {
+         const datetime m1End = m_confirmBarT + 45 * 60; // +2700000 ms
+         DrawTrend(CRT_M1_LON_M1, CRT_M1_LON_M1L,
+                   m_confirmTouchT, m1End, m_confirmM1Price,
+                   "", InpCRT_M1_ClrConfirm, 3);
+         // Label at end
+         if(ObjectFind(0, CRT_M1_LON_M1L) < 0)
          {
-            const double hi = iHigh(m_symbol, PERIOD_H4, sh);
-            if(hi > prevExt)
-               return(sh);
+            ObjectCreate(0, CRT_M1_LON_M1L, OBJ_TEXT, 0, m1End, m_confirmM1Price);
+            ObjectSetInteger(0, CRT_M1_LON_M1L, OBJPROP_SELECTABLE, false);
+            ObjectSetInteger(0, CRT_M1_LON_M1L, OBJPROP_HIDDEN, true);
+            ObjectSetString(0, CRT_M1_LON_M1L, OBJPROP_FONT, "Arial");
+            ObjectSetInteger(0, CRT_M1_LON_M1L, OBJPROP_FONTSIZE, 9);
+            ObjectSetInteger(0, CRT_M1_LON_M1L, OBJPROP_ANCHOR, ANCHOR_LEFT);
+            ObjectSetInteger(0, CRT_M1_LON_M1L, OBJPROP_ZORDER, 11);
+            ObjectSetInteger(0, CRT_M1_LON_M1L, OBJPROP_TIMEFRAMES, OBJ_ALL_PERIODS);
          }
+         ObjectMove(0, CRT_M1_LON_M1L, 0, m1End, m_confirmM1Price);
+         ObjectSetString(0, CRT_M1_LON_M1L, OBJPROP_TEXT, "M1");
+         ObjectSetInteger(0, CRT_M1_LON_M1L, OBJPROP_COLOR, InpCRT_M1_ClrConfirm);
       }
-      return(-1);
    }
 
-   int LondonH4ShiftFromTime(const datetime t0) const
+   void LondonSession(const int biasDir, const int retDir)
    {
-      if(t0 <= 0 || m_symbol == "")
-         return(-1);
-      return(iBarShift(m_symbol, PERIOD_H4, t0, true));
-   }
-
-   // Store extreme from a closed H4 shift (no draw).
-   void LondonStoreH4Extreme(const int h4Sh, const int side,
-                             datetime &outT, double &outExt) const
-   {
-      outT = 0;
-      outExt = 0.0;
-      if(h4Sh < 1 || side == 0)
-         return;
-
-      const int sec = PeriodSeconds(PERIOD_H4);
-      const datetime t0 = iTime(m_symbol, PERIOD_H4, h4Sh);
-      const double px = (side > 0 ? iLow(m_symbol, PERIOD_H4, h4Sh)
-                                  : iHigh(m_symbol, PERIOD_H4, h4Sh));
-      if(sec <= 0 || t0 <= 0 || px <= 0.0 || TimeCurrent() < t0 + (datetime)sec)
-         return;
-
-      outT = t0;
-      outExt = px;
-   }
-
-   // H4 stub: preserved candidates = green; swept+confirmed candle 1 = red.
-   void LondonDrawH4ExtremeAt(const datetime t0, const double px, const int side,
-                              const string tag,
-                              const string lineName, const string lblName,
-                              const bool sweptConfirmed)
-   {
-      if(t0 <= 0 || px <= 0.0 || tag == "" || side == 0)
+      // Sole bias source: Turtle Bias / Ret Bias
+      const int side = LondonBiasSide(biasDir, retDir);
+      if(side == 0)
       {
-         ObjectDelete(0, lineName);
-         ObjectDelete(0, lblName);
+         ClearDrawObjects();
+         LondonResetMarks();
+         m_lonBarT = 0;
+         m_lonBarHigh = 0.0;
+         m_lonBarLow = 0.0;
          return;
       }
 
-      const int sec = PeriodSeconds(PERIOD_H4);
-      if(sec <= 0)
-      {
-         ObjectDelete(0, lineName);
-         ObjectDelete(0, lblName);
-         return;
-      }
-
-      const datetime t1 = t0 + (datetime)sec;
-      const color clr = (sweptConfirmed ? clrRed : clrLime);
-      const int width = (sweptConfirmed ? 3 : 2);
-
-      if(ObjectFind(0, lineName) < 0)
-      {
-         ObjectCreate(0, lineName, OBJ_TREND, 0, t0, px, t1, px);
-         ObjectSetInteger(0, lineName, OBJPROP_SELECTABLE, false);
-         ObjectSetInteger(0, lineName, OBJPROP_HIDDEN, true);
-         ObjectSetInteger(0, lineName, OBJPROP_RAY_RIGHT, false);
-         ObjectSetInteger(0, lineName, OBJPROP_BACK, false);
-         ObjectSetInteger(0, lineName, OBJPROP_STYLE, STYLE_SOLID);
-         ObjectSetInteger(0, lineName, OBJPROP_WIDTH, width);
-         ObjectSetInteger(0, lineName, OBJPROP_ZORDER, 10);
-         ObjectSetInteger(0, lineName, OBJPROP_TIMEFRAMES, OBJ_ALL_PERIODS);
-      }
-      ObjectMove(0, lineName, 0, t0, px);
-      ObjectMove(0, lineName, 1, t1, px);
-      ObjectSetInteger(0, lineName, OBJPROP_COLOR, clr);
-      ObjectSetInteger(0, lineName, OBJPROP_WIDTH, width);
-      ObjectSetInteger(0, lineName, OBJPROP_RAY_RIGHT, false);
-
-      if(ObjectFind(0, lblName) < 0)
-      {
-         ObjectCreate(0, lblName, OBJ_TEXT, 0, t0, px);
-         ObjectSetInteger(0, lblName, OBJPROP_SELECTABLE, false);
-         ObjectSetInteger(0, lblName, OBJPROP_HIDDEN, true);
-         ObjectSetString(0, lblName, OBJPROP_FONT, "Arial");
-         ObjectSetInteger(0, lblName, OBJPROP_FONTSIZE, 9);
-         ObjectSetInteger(0, lblName, OBJPROP_ANCHOR, ANCHOR_LEFT_LOWER);
-         ObjectSetInteger(0, lblName, OBJPROP_ZORDER, 11);
-         ObjectSetInteger(0, lblName, OBJPROP_TIMEFRAMES, OBJ_ALL_PERIODS);
-      }
-      ObjectMove(0, lblName, 0, t0, px);
-      ObjectSetString(0, lblName, OBJPROP_TEXT, tag);
-      ObjectSetInteger(0, lblName, OBJPROP_COLOR, clr);
+      BuildH4History();
+      BuildM15History();
+      LondonRebuildLadder(side);
+      LondonDrawAll(side);
    }
 
-   void LondonDrawStoredMarks(const int side)
+   void LondonBreakSession() {}
+   void NewYorkSession() {}
+
+public:
+   CCRTModelOne()
    {
-      // Confirmed tap+engulf H4 → red "1" (any in the ladder); live/preserved 2/3 → green.
-      LondonDrawH4ExtremeAt(m_lonH4_1T, m_lonH4_1High, side, "1",
-                            CRT_M1_LON_HIGH1, CRT_M1_LON_HIL1, m_lonConfirmed);
-      LondonDrawH4ExtremeAt(m_lonH4_2T, m_lonH4_2High, side, "2",
-                            CRT_M1_LON_HIGH2, CRT_M1_LON_HIL2, false);
-      LondonDrawH4ExtremeAt(m_lonH4_3T, m_lonH4_3High, side, "3",
-                            CRT_M1_LON_HIGH3, CRT_M1_LON_HIL3, false);
+      m_symbol = "";
+      m_lonBarT = 0;
+      m_lonBarHigh = 0.0;
+      m_lonBarLow = 0.0;
+      m_h4N = 0;
+      m_m15N = 0;
+      LondonResetMarks();
    }
 
-   void LondonDrawCircle(const int sh)
-   {
-      const datetime t0 = iTime(m_symbol, PERIOD_M15, sh);
-      const double hi = iHigh(m_symbol, PERIOD_M15, sh);
-      const double lo = iLow(m_symbol, PERIOD_M15, sh);
-      if(t0 <= 0 || hi <= 0.0 || lo <= 0.0 || hi < lo)
-      {
-         LondonClearCircle();
-         return;
-      }
-
-      m_lonBarT = t0;
-      m_lonBarHigh = hi;
-      m_lonBarLow = lo;
-
-      const datetime t1 = t0 + (datetime)PeriodSeconds(PERIOD_M15);
-      const datetime utcBar = CRT_BrokerToUtc(t0);
-      MqlDateTime c;
-      TimeToStruct(utcBar + CentralOff(utcBar), c);
-      const string stamp = StringFormat("London %04d-%02d-%02d %02d:%02d %s",
-                                        c.year, c.mon, c.day, c.hour, c.min,
-                                        (CRT_CentralIsDaylight(utcBar) ? "CDT" : "CST"));
-
-      if(ObjectFind(0, CRT_M1_LON_BOX) < 0)
-      {
-         ObjectCreate(0, CRT_M1_LON_BOX, OBJ_RECTANGLE, 0, t0, hi, t1, lo);
-         ObjectSetInteger(0, CRT_M1_LON_BOX, OBJPROP_SELECTABLE, false);
-         ObjectSetInteger(0, CRT_M1_LON_BOX, OBJPROP_HIDDEN, true);
-         ObjectSetInteger(0, CRT_M1_LON_BOX, OBJPROP_BACK, false);
-         ObjectSetInteger(0, CRT_M1_LON_BOX, OBJPROP_FILL, false);
-         ObjectSetInteger(0, CRT_M1_LON_BOX, OBJPROP_STYLE, STYLE_SOLID);
-         ObjectSetInteger(0, CRT_M1_LON_BOX, OBJPROP_WIDTH, 2);
-         ObjectSetInteger(0, CRT_M1_LON_BOX, OBJPROP_COLOR, clrGold);
-         ObjectSetInteger(0, CRT_M1_LON_BOX, OBJPROP_ZORDER, 8);
-         ObjectSetInteger(0, CRT_M1_LON_BOX, OBJPROP_TIMEFRAMES, OBJ_ALL_PERIODS);
-      }
-      ObjectMove(0, CRT_M1_LON_BOX, 0, t0, hi);
-      ObjectMove(0, CRT_M1_LON_BOX, 1, t1, lo);
-      ObjectSetInteger(0, CRT_M1_LON_BOX, OBJPROP_COLOR, clrGold);
-      ObjectSetInteger(0, CRT_M1_LON_BOX, OBJPROP_WIDTH, 2);
-      ObjectSetInteger(0, CRT_M1_LON_BOX, OBJPROP_FILL, false);
-
-      // Keep stamp off the candle: label above + thin pointer to the box high.
-      const double point = SymbolInfoDouble(m_symbol, SYMBOL_POINT);
-      const double rng = MathMax(hi - lo, point * 10.0);
-      const double pad = MathMax(rng * 3.0, point * 80.0);
-      const datetime tMid = t0 + (datetime)(PeriodSeconds(PERIOD_M15) / 2);
-      const double lblPx = hi + pad;
-
-      if(ObjectFind(0, CRT_M1_LON_PTR) < 0)
-      {
-         ObjectCreate(0, CRT_M1_LON_PTR, OBJ_TREND, 0, tMid, hi, tMid, lblPx);
-         ObjectSetInteger(0, CRT_M1_LON_PTR, OBJPROP_SELECTABLE, false);
-         ObjectSetInteger(0, CRT_M1_LON_PTR, OBJPROP_HIDDEN, true);
-         ObjectSetInteger(0, CRT_M1_LON_PTR, OBJPROP_RAY_RIGHT, false);
-         ObjectSetInteger(0, CRT_M1_LON_PTR, OBJPROP_BACK, false);
-         ObjectSetInteger(0, CRT_M1_LON_PTR, OBJPROP_STYLE, STYLE_DOT);
-         ObjectSetInteger(0, CRT_M1_LON_PTR, OBJPROP_WIDTH, 1);
-         ObjectSetInteger(0, CRT_M1_LON_PTR, OBJPROP_COLOR, clrGold);
-         ObjectSetInteger(0, CRT_M1_LON_PTR, OBJPROP_ZORDER, 8);
-         ObjectSetInteger(0, CRT_M1_LON_PTR, OBJPROP_TIMEFRAMES, OBJ_ALL_PERIODS);
-      }
-      ObjectMove(0, CRT_M1_LON_PTR, 0, tMid, hi);
-      ObjectMove(0, CRT_M1_LON_PTR, 1, tMid, lblPx);
-      ObjectSetInteger(0, CRT_M1_LON_PTR, OBJPROP_COLOR, clrGold);
-      ObjectSetInteger(0, CRT_M1_LON_PTR, OBJPROP_STYLE, STYLE_DOT);
-      ObjectSetInteger(0, CRT_M1_LON_PTR, OBJPROP_WIDTH, 1);
-      ObjectSetInteger(0, CRT_M1_LON_PTR, OBJPROP_RAY_RIGHT, false);
-
-      if(ObjectFind(0, CRT_M1_LON_LBL) < 0)
-      {
-         ObjectCreate(0, CRT_M1_LON_LBL, OBJ_TEXT, 0, tMid, lblPx);
-         ObjectSetInteger(0, CRT_M1_LON_LBL, OBJPROP_SELECTABLE, false);
-         ObjectSetInteger(0, CRT_M1_LON_LBL, OBJPROP_HIDDEN, true);
-         ObjectSetString(0, CRT_M1_LON_LBL, OBJPROP_FONT, "Arial");
-         ObjectSetInteger(0, CRT_M1_LON_LBL, OBJPROP_FONTSIZE, 8);
-         ObjectSetInteger(0, CRT_M1_LON_LBL, OBJPROP_ANCHOR, ANCHOR_LOWER);
-         ObjectSetInteger(0, CRT_M1_LON_LBL, OBJPROP_COLOR, clrGold);
-         ObjectSetInteger(0, CRT_M1_LON_LBL, OBJPROP_ZORDER, 9);
-         ObjectSetInteger(0, CRT_M1_LON_LBL, OBJPROP_TIMEFRAMES, OBJ_ALL_PERIODS);
-      }
-      ObjectMove(0, CRT_M1_LON_LBL, 0, tMid, lblPx);
-      ObjectSetInteger(0, CRT_M1_LON_LBL, OBJPROP_ANCHOR, ANCHOR_LOWER);
-      ObjectSetString(0, CRT_M1_LON_LBL, OBJPROP_TEXT, stamp);
-   }
-
-   // Bias/Ret Bias side: +1 bull → H4 lows; -1 bear → H4 highs; 0 → no 1/2 marks.
+   // Bias/Ret Bias side: +1 bull → H4 lows; -1 bear → H4 highs; 0 → off.
    int LondonBiasSide(const int biasDir, const int retDir) const
    {
       if(biasDir > 0 || retDir > 0)
@@ -498,278 +776,6 @@ private:
       return(0);
    }
 
-   bool LondonM15TouchesLevel(const int sh, const double level, const int side) const
-   {
-      if(sh < 0 || level <= 0.0 || side == 0)
-         return(false);
-      const double h = iHigh(m_symbol, PERIOD_M15, sh);
-      const double l = iLow(m_symbol, PERIOD_M15, sh);
-      if(h <= 0.0 || l <= 0.0)
-         return(false);
-      if(side < 0)
-         return(h >= level); // bear → tap H4 high
-      return(l <= level);    // bull → tap H4 low
-   }
-
-   // Next closed M15 fully engulfs the tap candle in bias direction.
-   bool LondonM15EngulfsTap(const int confSh, const int tapSh, const int side) const
-   {
-      if(confSh < 1 || tapSh < 1 || side == 0)
-         return(false);
-
-      const double tH = iHigh(m_symbol, PERIOD_M15, tapSh);
-      const double tL = iLow(m_symbol, PERIOD_M15, tapSh);
-      const double o  = iOpen(m_symbol, PERIOD_M15, confSh);
-      const double c  = iClose(m_symbol, PERIOD_M15, confSh);
-      const double h  = iHigh(m_symbol, PERIOD_M15, confSh);
-      const double l  = iLow(m_symbol, PERIOD_M15, confSh);
-      if(tH <= 0.0 || tL <= 0.0 || h <= 0.0 || l <= 0.0)
-         return(false);
-      if(!(h >= tH && l <= tL))
-         return(false); // must engulf full tap range
-      if(side < 0)
-         return(c < o); // bearish engulf
-      return(c > o);    // bullish engulf
-   }
-
-   // Seed labels 1/2/3 from gold (in memory only).
-   // 1 = nearest closed H4 before 0:45 at/beyond gold M15 extreme; 2/3 = further.
-   void LondonSeedMarks(const int side)
-   {
-      LondonResetMarks();
-      m_lonSide = side;
-      if(side == 0 || m_lonBarT <= 0)
-         return;
-
-      const double goldExt = (side > 0 ? m_lonBarLow : m_lonBarHigh);
-      if(goldExt <= 0.0)
-         return;
-
-      double dummy[];
-      CopyClose(m_symbol, PERIOD_H4, 0, 64, dummy);
-
-      const int h4One = LondonFindH4SweepableBeforeGold(m_lonBarT, goldExt, side);
-      LondonStoreH4Extreme(h4One, side, m_lonH4_1T, m_lonH4_1High);
-
-      const int h4Two = LondonFindH4NextExtreme(h4One, m_lonH4_1High, side);
-      LondonStoreH4Extreme(h4Two, side, m_lonH4_2T, m_lonH4_2High);
-
-      const int h4Three = LondonFindH4NextExtreme(h4Two, m_lonH4_2High, side);
-      LondonStoreH4Extreme(h4Three, side, m_lonH4_3T, m_lonH4_3High);
-   }
-
-   // From current candle 1, push 2 and 3 further (older, more extreme).
-   void LondonAdvanceTwoThreeFromOne(const int side)
-   {
-      m_lonH4_2T = 0;
-      m_lonH4_2High = 0.0;
-      m_lonH4_3T = 0;
-      m_lonH4_3High = 0.0;
-      if(side == 0 || m_lonH4_1T <= 0 || m_lonH4_1High <= 0.0)
-         return;
-
-      const int sh1 = LondonH4ShiftFromTime(m_lonH4_1T);
-      if(sh1 < 1)
-         return;
-
-      const int h4Two = LondonFindH4NextExtreme(sh1, m_lonH4_1High, side);
-      LondonStoreH4Extreme(h4Two, side, m_lonH4_2T, m_lonH4_2High);
-
-      const int h4Three = LondonFindH4NextExtreme(h4Two, m_lonH4_2High, side);
-      LondonStoreH4Extreme(h4Three, side, m_lonH4_3T, m_lonH4_3High);
-   }
-
-   // Fail @1 (tap, no engulf) → 2 becomes 1, 3 becomes 2, find new 3 further.
-   void LondonRotateMarks(const int side)
-   {
-      if(side == 0)
-         return;
-
-      if(m_lonH4_2T <= 0 || m_lonH4_2High <= 0.0)
-      {
-         // Nothing to promote — clear 1 and stop searching.
-         m_lonH4_1T = 0;
-         m_lonH4_1High = 0.0;
-         m_lonH4_2T = 0;
-         m_lonH4_2High = 0.0;
-         m_lonH4_3T = 0;
-         m_lonH4_3High = 0.0;
-         m_lonFrozen = true;
-         return;
-      }
-
-      m_lonH4_1T = m_lonH4_2T;
-      m_lonH4_1High = m_lonH4_2High;
-      m_lonH4_2T = m_lonH4_3T;
-      m_lonH4_2High = m_lonH4_3High;
-      m_lonH4_3T = 0;
-      m_lonH4_3High = 0.0;
-
-      // New 1 is set; push 2/3 further from it (keeps ladder filled).
-      LondonAdvanceTwoThreeFromOne(side);
-   }
-
-   // Confirmed H4 is candle 1 (red); rebuild green 2/3 further from that candle.
-   void LondonLockConfirmedOne(const int side)
-   {
-      m_lonConfirmed = true;
-      m_lonFrozen = true;
-      m_lonTouchT = 0;
-      // Whatever H4 just got tap+engulf is already in slot 1 — extend 2/3 past it.
-      LondonAdvanceTwoThreeFromOne(side);
-   }
-
-   // Replay M15 from gold → now (or 03:59 NY): tap@1 + no engulf → rotate.
-   void LondonRebuildFromHistory(const int side)
-   {
-      LondonSeedMarks(side);
-      if(side == 0 || m_lonH4_1High <= 0.0)
-         return;
-
-      double dummy[];
-      CopyClose(m_symbol, PERIOD_M15, 0, 96, dummy);
-
-      const datetime cutoffUtc = LondonNyCutoffUtc(m_lonBarT);
-      const int m15Sec = PeriodSeconds(PERIOD_M15);
-      if(m15Sec <= 0)
-         return;
-
-      const int bars = iBars(m_symbol, PERIOD_M15);
-      const int lim = MathMin(bars - 1, 96);
-
-      // Oldest closed M15 at/after gold → newest closed (shift high → 1).
-      int oldest = -1;
-      for(int i = 1; i <= lim; i++)
-      {
-         const datetime t = iTime(m_symbol, PERIOD_M15, i);
-         if(t <= 0)
-            continue;
-         if(t < m_lonBarT)
-            break;
-         oldest = i;
-      }
-      if(oldest < 1)
-      {
-         if(TimeGMT() >= cutoffUtc)
-            m_lonFrozen = true;
-         return;
-      }
-
-      for(int sh = oldest; sh >= 1; sh--)
-      {
-         if(m_lonConfirmed || m_lonFrozen)
-            break;
-
-         const datetime barT = iTime(m_symbol, PERIOD_M15, sh);
-         if(barT <= 0 || barT < m_lonBarT)
-            continue;
-
-         const datetime barCloseUtc = CRT_BrokerToUtc(barT + (datetime)m15Sec);
-         if(barCloseUtc > cutoffUtc)
-            break; // past 03:59 NY — stop searching; marks stay
-
-         if(m_lonTouchT == 0)
-         {
-            if(m_lonH4_1High > 0.0 && LondonM15TouchesLevel(sh, m_lonH4_1High, side))
-               m_lonTouchT = barT;
-            continue;
-         }
-
-         if(barT <= m_lonTouchT)
-            continue;
-
-         // Next closed candle after the tap — confirm or fail/rotate.
-         const int tapSh = iBarShift(m_symbol, PERIOD_M15, m_lonTouchT, true);
-         if(tapSh < 1)
-         {
-            m_lonTouchT = 0;
-            continue;
-         }
-
-         if(LondonM15EngulfsTap(sh, tapSh, side))
-         {
-            // This H4 (current 1 — maybe originally 2 or 3 after fails) is the
-            // red candle; not necessarily the nearest to 0:45. Then 2/3 move further.
-            LondonLockConfirmedOne(side);
-            break;
-         }
-
-         // Tap but no engulf → fail: 2→1, 3→2, new 3 further; keep hunting.
-         LondonRotateMarks(side);
-         m_lonTouchT = 0;
-
-         // Same fail candle may already tap the new level 1.
-         if(!m_lonFrozen && m_lonH4_1High > 0.0 &&
-            LondonM15TouchesLevel(sh, m_lonH4_1High, side))
-            m_lonTouchT = barT;
-      }
-
-      if(!m_lonConfirmed && TimeGMT() >= cutoffUtc)
-         m_lonFrozen = true; // no setup by 03:59 NY — hold until next day
-   }
-
-   //--- Session 1: London. Gold 12:45 M15 + H4 "1"/"2"/"3" with fail/rotate.
-   void LondonSession(const int biasDir, const int retDir)
-   {
-      const int sh = LondonFind1245Shift();
-      if(sh < 0)
-      {
-         LondonClearCircle();
-         m_lonBarT = 0;
-         m_lonBarHigh = 0.0;
-         m_lonBarLow = 0.0;
-         LondonResetMarks();
-         return;
-      }
-      LondonDrawCircle(sh);
-
-      const int side = LondonBiasSide(biasDir, retDir);
-      if(side == 0)
-      {
-         ObjectDelete(0, CRT_M1_LON_HIGH1);
-         ObjectDelete(0, CRT_M1_LON_HIL1);
-         ObjectDelete(0, CRT_M1_LON_HIGH2);
-         ObjectDelete(0, CRT_M1_LON_HIL2);
-         ObjectDelete(0, CRT_M1_LON_HIGH3);
-         ObjectDelete(0, CRT_M1_LON_HIL3);
-         LondonResetMarks();
-         return;
-      }
-
-      // Rebuild 1/2/3 (+ rotations) from gold→now so remounts stay consistent.
-      LondonRebuildFromHistory(side);
-      LondonDrawStoredMarks(side);
-   }
-
-   //--- Session 2: London break (same Model One pattern — not built yet).
-   void LondonBreakSession()
-   {
-   }
-
-   //--- Session 3: New York (same Model One pattern — not built yet).
-   void NewYorkSession()
-   {
-   }
-
-public:
-   CCRTModelOne()
-   {
-      m_symbol = "";
-      m_lonBarT = 0;
-      m_lonBarHigh = 0.0;
-      m_lonBarLow = 0.0;
-      m_lonH4_1T = 0;
-      m_lonH4_1High = 0.0;
-      m_lonH4_2T = 0;
-      m_lonH4_2High = 0.0;
-      m_lonH4_3T = 0;
-      m_lonH4_3High = 0.0;
-      m_lonSide = 0;
-      m_lonConfirmed = false;
-      m_lonFrozen = false;
-      m_lonTouchT = 0;
-   }
-
    void Init(const string symbol = "")
    {
       m_symbol = (symbol == "" ? _Symbol : symbol);
@@ -777,10 +783,9 @@ public:
       m_lonBarHigh = 0.0;
       m_lonBarLow = 0.0;
       LondonResetMarks();
-      LondonClearCircle();
+      ClearDrawObjects();
    }
 
-   // Runs all Model One sessions. biasDir/retDir from Turtle Bias panel.
    void Update(const string symbol = "",
                const int biasDir = 0,
                const int retDir = 0)
@@ -797,7 +802,7 @@ public:
 
    void Delete()
    {
-      LondonClearCircle();
+      ClearDrawObjects();
       m_lonBarT = 0;
       m_lonBarHigh = 0.0;
       m_lonBarLow = 0.0;
@@ -818,11 +823,9 @@ public:
    bool     LondonSetupConfirmed() const { return(m_lonConfirmed); }
    bool     LondonSearchFrozen() const { return(m_lonFrozen); }
 
-   // Compat while only London is live.
-   datetime BarTime() const { return(LondonBarTime()); }
-   double   BarHigh() const { return(LondonBarHigh()); }
-   double   BarLow()  const { return(LondonBarLow()); }
-   bool     HasMark() const { return(LondonHasMark()); }
+   datetime LondonConfirmTouchT() const { return(m_confirmTouchT); }
+   double   LondonConfirmM1Price() const { return(m_confirmM1Price); }
+   datetime LondonConfirmBarT() const { return(m_confirmBarT); }
 };
 
 #endif

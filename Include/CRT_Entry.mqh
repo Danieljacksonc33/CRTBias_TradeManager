@@ -1718,15 +1718,21 @@ private:
          return;
       }
       ApplyStop(s); // Model 1A/1B
+      // Setup side must be an explicit CRT buy or sell (never NONE → sell by accident).
+      if(s.bias != CRT_BULLISH && s.bias != CRT_BEARISH)
+         return;
       const bool isBuy = (s.bias == CRT_BULLISH);
-      // Turtle Bias / Ret only. Both Waiting → no take.
-      // Else setup side must match Bias OR Ret (same symbol).
+
+      // Turtle Bias / Ret Bias gate (hard):
+      // - Both Waiting → no take.
+      // - BUY only if Bias bullish OR Ret Bias bullish.
+      // - SELL only if Bias bearish OR Ret Bias bearish.
+      // CRT structure alone never authorizes a take.
       {
-         int biasDir = 0, retDir = 0;
+         string why = "";
          CCRTTurtleBias panel;
-         panel.Dirs(s.symbol, (ENUM_TIMEFRAMES)InpTurtleBiasTf, biasDir, retDir);
-         const int need = isBuy ? 1 : -1;
-         if(biasDir == 0 && retDir == 0)
+         if(!panel.AllowsSetupSide(s.symbol, (ENUM_TIMEFRAMES)InpTurtleBiasTf,
+                                   isBuy, why))
          {
             const datetime nowSkip = TimeCurrent();
             if(s.orderTry == 0 || (nowSkip - s.orderTry) >= 60)
@@ -1734,20 +1740,7 @@ private:
                s.orderTry = nowSkip;
                Print("CRT trade — skip ", PairName(s.symbol), " ",
                      TfSpoken(s.biasTf), " ", (isBuy ? "BUY" : "SELL"),
-                     " Bias and Ret Waiting");
-            }
-            return;
-         }
-         if(biasDir != need && retDir != need)
-         {
-            const datetime nowSkip = TimeCurrent();
-            if(s.orderTry == 0 || (nowSkip - s.orderTry) >= 60)
-            {
-               s.orderTry = nowSkip;
-               Print("CRT trade — skip ", PairName(s.symbol), " ",
-                     TfSpoken(s.biasTf), " ", (isBuy ? "BUY" : "SELL"),
-                     " not aligned with Bias(", IntegerToString(biasDir),
-                     ")/Ret(", IntegerToString(retDir), ")");
+                     " | ", why);
             }
             return;
          }

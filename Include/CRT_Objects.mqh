@@ -445,7 +445,7 @@ public:
    {
       SCRTDepositRisk riskInit;
       CRT_DepositRiskCalc(riskInit);
-      Print("CRTBias+Trademanager v3.07 | Turtle Bias copy | Take=", (InpTakeTrades ? "ON" : "OFF"),
+      Print("CRTBias+Trademanager v3.09 | Model One 1/2/3+M1 | Take=", (InpTakeTrades ? "ON" : "OFF"),
             " | InitialDeposit=$", DoubleToString(riskInit.initialDeposit, 2),
             " ", CRT_RiskBracketLabel(riskInit.bracket),
             " TotalRisk=$", DoubleToString(riskInit.totalRisk, 2),

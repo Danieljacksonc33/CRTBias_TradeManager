@@ -295,7 +295,7 @@ public:
       eng.Deinit();
    }
 
-   // Silent per-symbol Bias/Ret dirs for Take gate (+1 bull, -1 bear, 0 none).
+   // Silent per-symbol Bias/Ret dirs for Take gate (+1 bull, -1 bear, 0 Waiting).
    void Dirs(const string symbol, const ENUM_TIMEFRAMES biasTf,
              int &biasDir, int &retDir)
    {
@@ -318,6 +318,38 @@ public:
       else if(tmp.retKind == TURTLE_KIND_RET_BEAR)
          retDir = -1;
       eng.Deinit();
+   }
+
+   // Hard Take rule (Turtle Bias / Ret only — never CRT structure alone):
+   // 1) Bias and Ret both Waiting (0) → NO take.
+   // 2) Setup BUY only if Bias is bullish OR Ret Bias is bullish.
+   // 3) Setup SELL only if Bias is bearish OR Ret Bias is bearish.
+   // Returns false + reason when blocked.
+   bool AllowsSetupSide(const string symbol, const ENUM_TIMEFRAMES biasTf,
+                        const bool setupIsBuy, string &reasonOut)
+   {
+      reasonOut = "";
+      int biasDir = 0, retDir = 0;
+      Dirs(symbol, biasTf, biasDir, retDir);
+
+      if(biasDir == 0 && retDir == 0)
+      {
+         reasonOut = "Bias and Ret Bias Waiting — no take";
+         return(false);
+      }
+
+      const int need = setupIsBuy ? 1 : -1;
+      const bool biasOk = (biasDir == need);
+      const bool retOk  = (retDir == need);
+      if(biasOk || retOk)
+         return(true);
+
+      reasonOut = StringFormat(
+         "setup %s not in Bias(%s) or Ret Bias(%s) direction",
+         (setupIsBuy ? "BUY" : "SELL"),
+         Word(biasDir),
+         Word(retDir));
+      return(false);
    }
 };
 
