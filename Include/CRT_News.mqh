@@ -2,7 +2,8 @@
 //| CRT_News.mqh — MT5 Economic Calendar (red-folder / HIGH)         |
 //| - No new takes ±InpCRTNewsMinutes around HIGH news for the pair  |
 //| - Open CRT legs: SL→BE when inside the pre-news window           |
-//| - Alert ~InpCRTNewsMinutes before: "GBPAUD CPI news 30 minutes…" |
+//| - Alert ~InpCRTNewsMinutes before:                               |
+//|   "GBPAUD — AUD CPI @ 3:30am CST. no trade B/A news"             |
 //+------------------------------------------------------------------+
 #ifndef CRT_NEWS_MQH
 #define CRT_NEWS_MQH
@@ -13,9 +14,9 @@
 
 input group "=== CRT News (Economic Calendar) ==="
 input bool InpCRTNewsEnable      = true;  // Master switch
-input int  InpCRTNewsMinutes     = 30;    // Block ± minutes around HIGH (red) news
+input int  InpCRTNewsMinutes     = 30;    // Block ± minutes around HIGH (red-folder) news
 input bool InpCRTNewsBeBefore    = true;  // Move open CRT SL→BE in pre-news window
-input bool InpCRTNewsAlert       = true;  // Alert when news is N minutes away
+input bool InpCRTNewsAlert       = true;  // Alert ONLY for red-folder (HIGH) news
 
 #define CRT_NEWS_ALERT_GV "CRT_NEWS_EVT_"
 
@@ -98,6 +99,52 @@ string CRT_NewsEventName(const ulong eventId)
    if(ev.name != "")
       return(ev.name);
    return("News");
+}
+
+// America/Chicago wall clock for alert text (CST/CDT).
+datetime CRT_NewsCalTime(const int year, const int mon, const int day, const int hour)
+{
+   MqlDateTime d;
+   d.year = year;
+   d.mon = mon;
+   d.day = day;
+   d.hour = hour;
+   d.min = 0;
+   d.sec = 0;
+   return(StructToTime(d));
+}
+
+int CRT_NewsNthSunday(const int year, const int mon, const int n)
+{
+   MqlDateTime first;
+   TimeToStruct(CRT_NewsCalTime(year, mon, 1, 0), first);
+   int day = 1 + ((7 - first.day_of_week) % 7);
+   day += 7 * (n - 1);
+   return(day);
+}
+
+bool CRT_NewsCentralIsDaylight(const datetime utc)
+{
+   MqlDateTime g;
+   TimeToStruct(utc, g);
+   const datetime startUtc = CRT_NewsCalTime(g.year, 3, CRT_NewsNthSunday(g.year, 3, 2), 8);
+   const datetime endUtc = CRT_NewsCalTime(g.year, 11, CRT_NewsNthSunday(g.year, 11, 1), 7);
+   return(utc >= startUtc && utc < endUtc);
+}
+
+string CRT_NewsFormatCentralTime(const datetime serverTime)
+{
+   // Calendar values use trade-server time → UTC → America/Chicago.
+   const datetime utc = serverTime - (TimeCurrent() - TimeGMT());
+   const bool dst = CRT_NewsCentralIsDaylight(utc);
+   const int off = dst ? -5 * 3600 : -6 * 3600;
+   MqlDateTime c;
+   TimeToStruct(utc + off, c);
+   int h12 = c.hour % 12;
+   if(h12 == 0)
+      h12 = 12;
+   const string ampm = (c.hour < 12) ? "am" : "pm";
+   return(StringFormat("%d:%02d%s %s", h12, c.min, ampm, (dst ? "CDT" : "CST")));
 }
 
 // Next HIGH event for currency in [from,to]. Returns event time (UTC) or 0.
@@ -316,19 +363,27 @@ void CRT_NewsManageOpenBe()
    }
 }
 
-void CRT_NewsFireAlert(const string pair, const string eventName,
-                       const int minutesAway, const ulong eventId)
+void CRT_NewsFireAlert(const string pair, const string currency,
+                       const string eventName, const datetime eventTime,
+                       const ulong eventId)
 {
-   if(!InpCRTNewsAlert || minutesAway < 0)
+   if(!InpCRTNewsAlert || eventId == 0 || eventTime <= 0)
+      return;
+   // Hard gate: alerts only for red-folder (HIGH). Never yellow/orange/low.
+   if(!CRT_NewsIsHigh(eventId))
       return;
 
    const string key = CRT_NEWS_ALERT_GV + IntegerToString((long)eventId);
    if(StringLen(key) <= 63 && GlobalVariableCheck(key))
       return; // once per event
 
+   const string when = CRT_NewsFormatCentralTime(eventTime);
+   const string ccy = (currency != "" ? currency : "?");
+   const string name = (eventName != "" ? eventName : "News");
+   // e.g. "EURUSD — USD FOMC Statement @ 3:30am CST. no trade B/A news"
    const string msg = StringFormat(
-      "CRT News — %s %s news %d minutes from now",
-      pair, eventName, minutesAway);
+      "%s — %s %s @ %s. no trade B/A news",
+      pair, ccy, name, when);
 
    // Prefer shared CRT alert channels (VPS-aware).
    // Mark fingerprint only after host allows fire (avoid eating the alert on PC
@@ -366,17 +421,17 @@ void CRT_NewsScanAlertsForSymbol(const string symbol)
 
    const string pair = CRT_NewsPairLabel(symbol);
 
-   if(tB > now)
+   if(tB > now && idB != 0 && CRT_NewsIsHigh(idB))
    {
       const int mins = (int)MathRound((double)(tB - now) / 60.0);
       if(mins <= lead)
-         CRT_NewsFireAlert(pair, nameB, mins, idB);
+         CRT_NewsFireAlert(pair, base, nameB, tB, idB);
    }
-   if(tQ > now)
+   if(tQ > now && idQ != 0 && CRT_NewsIsHigh(idQ))
    {
       const int mins = (int)MathRound((double)(tQ - now) / 60.0);
       if(mins <= lead)
-         CRT_NewsFireAlert(pair, nameQ, mins, idQ);
+         CRT_NewsFireAlert(pair, quote, nameQ, tQ, idQ);
    }
 }
 
@@ -399,9 +454,9 @@ void CRT_NewsInit()
 {
    g_crtNewsLastPoll = 0;
    if(InpCRTNewsEnable)
-      Print("CRT News — HIGH (red) calendar | ±", InpCRTNewsMinutes,
+      Print("CRT News — red-folder (HIGH) only | ±", InpCRTNewsMinutes,
             "m no-take | BE before news=", (InpCRTNewsBeBefore ? "ON" : "OFF"),
-            " | alert=", (InpCRTNewsAlert ? "ON" : "OFF"));
+            " | alert=", (InpCRTNewsAlert ? "ON red-folder only" : "OFF"));
 }
 
 void CRT_NewsDeinit()

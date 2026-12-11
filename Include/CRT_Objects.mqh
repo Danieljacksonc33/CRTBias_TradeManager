@@ -9,8 +9,9 @@
 #include "CRT_Sheet.mqh"
 #include "CRT_XmlLog.mqh"
 #include "CRT_Entry.mqh"
-#include "CRT_News.mqh"     // Economic Calendar HIGH / red-folder
-#include "CRT_ModelOne.mqh" // Model One: London / LondonBreak / NewYork sessions
+#include "CRT_News.mqh"      // Economic Calendar HIGH / red-folder
+#include "CRT_TradeTime.mqh" // London / LondonBreak / NewYork windows (NY clock)
+#include "CRT_ModelOne.mqh"  // Model One: London / LondonBreak / NewYork sessions
 // CRT_LiqTap removed — morning pine/LiqTap work wiped; start clean.
 
 // Stop prices. Same ladder the trade manager already uses.
@@ -293,6 +294,7 @@ public:
    CCRTTrade       Trade;
    CCRTEntry       Entry;
    CCRTTurtleBias  TurtleBias; // Turtle Bias/Ret Bias copy (originals untouched)
+   CCRTTradeTime   TradeTime;  // London / LondonBreak / NewYork windows (NY time)
    CCRTModelOne    ModelOne;   // Model One: LondonSession → Break → NY
 
    // Wipe leftover LiqTap / morning-session objects from the chart.
@@ -464,6 +466,7 @@ public:
       WipeZigzagResiduals();        // clear old zigzag panel labels
       TurtleBias.WipeResiduals();
       TurtleBias.Init((ENUM_TIMEFRAMES)InpTurtleBiasTf);
+      TradeTime.Init();
       ModelOne.Init(_Symbol);
       CRT_BarCountdownDelete();
       Comment("");
@@ -503,6 +506,7 @@ public:
       WipeLiqTapResiduals();
       WipeZigzagResiduals();
       ModelOne.Delete();
+      TradeTime.Deinit();
       TurtleBias.Delete();
       CRT_NewsDeinit();
       CRT_AlertDeinit();
@@ -534,6 +538,7 @@ public:
       CRT_BarCountdownOnTimer();
       CRT_QtoUpdate();
       ModelOne.Update(_Symbol, TurtleBias.BiasDir(), TurtleBias.RetBiasDir());
+      TradeTime.UpdateShades(); // visual-only NY session bands — no take gate
       CRT_AlertOnTimer(Engine.Watch, Engine.Cfg, SweepTolerancePoints, KeyLevelTolerancePoints);
       CRT_NewsOnTimer(Engine.Watch);
       CRT_XmlHeartbeat();
@@ -553,6 +558,7 @@ public:
          CRT_BarCountdownUpdate();
          TurtleBiasTick();
          Entry.Update(Engine.Watch, Engine.Cfg, ZigzagTrendBias()); // re-snap CISD to LTF candle
+         TradeTime.UpdateShades(true); // visual-only — refresh shade height to view
       }
    }
 

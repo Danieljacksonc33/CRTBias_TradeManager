@@ -1719,12 +1719,25 @@ private:
       }
       ApplyStop(s); // Model 1A/1B
       const bool isBuy = (s.bias == CRT_BULLISH);
-      // Only take when CRT side matches Turtle Bias OR Ret Bias (same symbol).
+      // Turtle Bias / Ret only. Both Waiting → no take.
+      // Else setup side must match Bias OR Ret (same symbol).
       {
          int biasDir = 0, retDir = 0;
          CCRTTurtleBias panel;
          panel.Dirs(s.symbol, (ENUM_TIMEFRAMES)InpTurtleBiasTf, biasDir, retDir);
          const int need = isBuy ? 1 : -1;
+         if(biasDir == 0 && retDir == 0)
+         {
+            const datetime nowSkip = TimeCurrent();
+            if(s.orderTry == 0 || (nowSkip - s.orderTry) >= 60)
+            {
+               s.orderTry = nowSkip;
+               Print("CRT trade — skip ", PairName(s.symbol), " ",
+                     TfSpoken(s.biasTf), " ", (isBuy ? "BUY" : "SELL"),
+                     " Bias and Ret Waiting");
+            }
+            return;
+         }
          if(biasDir != need && retDir != need)
          {
             const datetime nowSkip = TimeCurrent();

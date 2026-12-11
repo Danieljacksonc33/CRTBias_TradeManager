@@ -20,8 +20,9 @@ string CRT_BuildChartDetail(const SCRTResult &r, const ENUM_TIMEFRAMES tf)
    if(r.status != STATUS_CONFIRMED || r.bias == CRT_NONE)
       return("Chart " + _Symbol + ": no live CRT\n");
 
+   // CRT range side is setup geometry — not the Turtle Bias panel.
    return(
-      "Chart " + _Symbol + ": " + CRT_BiasSideText(r.bias) + "\n"
+      "Chart " + _Symbol + " CRT: " + CRT_BiasSideText(r.bias) + "\n"
       "Range: " + TimeToString(r.rangeTime, TIME_DATE|TIME_MINUTES) + "\n"
       "Key: " + r.keyName + "\n"
    );
@@ -33,22 +34,24 @@ void CRT_BiasLetterClear()
    ObjectDelete(0, CRT_BIAS_SUB);
 }
 
-void CRT_BiasLetterUpdate(const SCRTResult &r)
+// Letter = Turtle Bias only (Bias, else Ret). Never CRT-structure / zigzag.
+void CRT_BiasLetterUpdate(const int turtleBiasDir, const int turtleRetDir)
 {
    string letter = "—";
    string sub = "NONE";
    color clr = clrGray;
 
-   if(r.status == STATUS_CONFIRMED && r.bias == CRT_BULLISH)
+   const int side = (turtleBiasDir != 0 ? turtleBiasDir : turtleRetDir);
+   if(side > 0)
    {
       letter = "B";
-      sub = "BUY";
+      sub = (turtleBiasDir > 0 ? "BIAS" : "RET");
       clr = clrLime;
    }
-   else if(r.status == STATUS_CONFIRMED && r.bias == CRT_BEARISH)
+   else if(side < 0)
    {
       letter = "S";
-      sub = "SELL";
+      sub = (turtleBiasDir < 0 ? "BIAS" : "RET");
       clr = clrRed;
    }
 
@@ -93,7 +96,9 @@ void CRT_DashboardUpdate(const SCRTResult &chartResult,
                          SCRTScanHit &hits[],
                          const bool showPriceLabels,
                          const color clrHigh,
-                         const color clrLow)
+                         const color clrLow,
+                         const int turtleBiasDir = 0,
+                         const int turtleRetDir = 0)
 {
    for(int i = ObjectsTotal(0) - 1; i >= 0; i--)
    {
@@ -109,8 +114,8 @@ void CRT_DashboardUpdate(const SCRTResult &chartResult,
 
    Comment(body);
 
-   // Letter first, then prices LEFT of it — never under the glyph.
-   CRT_BiasLetterUpdate(chartResult);
+   // Letter = Turtle Bias/Ret only — not CRT-structure B/S.
+   CRT_BiasLetterUpdate(turtleBiasDir, turtleRetDir);
    CRT_PriceHudUpdate(chartResult, clrHigh, clrLow, showPriceLabels);
    CRT_RiskDashUpdate(); // Money avail + Risk/entry (InitialDeposit)
    ChartRedraw(0);
