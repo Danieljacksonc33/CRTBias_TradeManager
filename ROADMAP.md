@@ -1,31 +1,22 @@
-# CRTBias Trade Manager — Product Roadmap & Status
+# CRTBias Trade Manager — Product Roadmap & Status (Sandbox)
 
 | | |
 |---|---|
-| **Role** | Test / build EA for **Turtle** |
+| **Role** | Sandbox / training ground for **Toto** |
 | **Repository** | [CRTBias_TradeManager](https://github.com/Danieljacksonc33/CRTBias_TradeManager) |
-| **Production** | [Turtle-EA](https://github.com/Danieljacksonc33/Turtle-EA) |
-| **Personal scratch** | Local `Sandbox` EA — not on GitHub |
+| **Production twin** | [Turtle-EA / Toto](https://github.com/Danieljacksonc33/Turtle-EA) |
 | **Platform** | MetaTrader 5 (MQL5) |
 | **Last updated** | 2026-12-11 |
 
-> **How to use this file:** Test features here. When proven, port to **Turtle**, tick both roadmaps, commit, and push.
-
----
-
-## Pipeline
-
-```
-Sandbox (personal try) → CRT Bias Trade Manager (test) → Turtle (EA)
-```
+> **How to use this file:** Build features here first. When a feature is proven, port it to Toto, tick both roadmaps, commit, and push. GitHub is the scoreboard.
 
 ---
 
 ## Vision
 
-Same product as **Turtle**: Weekly bias, drawn liquidity, two entry models inside London / London Break / New York, true open (quarterly), news, spread, risk, SMT, alerts, and a multi-pair dashboard.
+Same product as **Toto**: Weekly bias, drawn liquidity, two entry models inside London / London Break / New York, true open (quarterly), news, spread, risk, SMT, alerts, and a multi-pair dashboard.
 
-This repo is where rules are tested and hardened before a clean copy moves to Turtle.
+This repo is where rules are invented and hardened before a clean copy moves to Toto.
 
 ---
 
@@ -66,7 +57,7 @@ Quarterly (and session) lines drawn. Both entry types must respect the quarterly
 
 ## Entry models
 
-### Entry 1 — CRT *(core path live here)*
+### Entry 1 — CRT *(core path live in this sandbox)*
 
 1. Sweep of a high or low  
 2. Close back inside the range  
@@ -86,7 +77,7 @@ Quarterly (and session) lines drawn. Both entry types must respect the quarterly
 
 ---
 
-## Status — CRT
+## Status — CRT sandbox
 
 | # | Module | Status | Notes |
 |---|--------|--------|-------|
@@ -109,7 +100,7 @@ Quarterly (and session) lines drawn. Both entry types must respect the quarterly
 | 17 | London 0:45 CST | **Done** | Gold M15 + H4 1/2/3 |
 | 18 | Multi-pair dashboard | **Done** | Scanner + dashboard / sheet |
 
-### Checklist
+### Checklist (sandbox)
 
 - [x] Bias + Ret + take alignment  
 - [x] DOL ladder  
@@ -127,16 +118,16 @@ Quarterly (and session) lines drawn. Both entry types must respect the quarterly
 - [ ] Session **hard take gate**  
 - [ ] True open **hard entry filter**  
 - [ ] SMT divergence  
-- [ ] Port proven modules → Turtle  
+- [ ] Port proven modules → Toto  
 
 ---
 
 ## Recommended next work (order)
 
-1. **Entry 2** — tap Model One 1/2/3 during session; quarterly side; TP = weekly DOL  
-2. **Hard gates** — session + true open on Entry 1 and Entry 2  
+1. **Entry 2** — detect tap of Model One levels 1/2/3 during session; require quarterly side; set TP to weekly DOL  
+2. **Hard gates** — session window + true open on Entry 1 and Entry 2  
 3. **SMT**  
-4. **Port to Turtle**  
+4. **Port to Toto** — Entry 1, Entry 2, risk, spread, gates, alerts  
 5. Keep both `ROADMAP.md` files in sync after each push  
 
 ---
@@ -144,14 +135,14 @@ Quarterly (and session) lines drawn. Both entry types must respect the quarterly
 ## Workflow
 
 ```
-Sandbox (personal try)
-  → CRT Bias Trade Manager (test)
-  → Turtle (EA)
-  → tick ROADMAPs → commit → push
+Idea → implement in CRTBias_TradeManager
+     → prove on chart
+     → clean port to Toto (Turtle-EA)
+     → tick both ROADMAPs → commit → push
 ```
 
-Turtle roadmap: [Turtle ROADMAP](https://github.com/Danieljacksonc33/Turtle-EA/blob/main/ROADMAP.md)
+Production roadmap: [Toto ROADMAP](https://github.com/Danieljacksonc33/Turtle-EA/blob/main/ROADMAP.md)
 
 ---
 
-*Source of truth for CRT done vs remaining. Update whenever a module ships.*
+*Source of truth for sandbox done vs remaining. Update whenever a module ships.*
