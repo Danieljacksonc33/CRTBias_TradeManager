@@ -1,12 +1,15 @@
-# CRTBias+Trademanager
+# CRTBias Trade Manager (Sandbox for Toto)
 
-**MetaTrader 5 Expert Advisor** — CRT bias scanner, chart visuals, H4+ alerts, and a manual trade manager in one attach.
+**MetaTrader 5 Expert Advisor** — CRT scanner, Turtle Bias / Ret, DOL, sessions, news, risk, and trade management.  
+This repo is the **sandbox** where Toto is trained; proven modules port to [Turtle-EA / Toto](https://github.com/Danieljacksonc33/Turtle-EA).
 
 [![MT5](https://img.shields.io/badge/Platform-MetaTrader%205-blue)](https://www.metatrader5.com/)
 [![Language](https://img.shields.io/badge/Language-MQL5-orange)](https://www.mql5.com/)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-> **Does not open trades.** It detects CRT bias, manages risk on *your* manual positions, and notifies you when higher-timeframe bias appears.
+> **Status board:** see **[ROADMAP.md](ROADMAP.md)** for done vs next. Quick ticks: [FEATURES.md](FEATURES.md).
+
+> Trading software. Not financial advice. Use at your own risk.
 
 ---
 

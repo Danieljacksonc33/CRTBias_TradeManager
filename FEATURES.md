@@ -1,109 +1,53 @@
 # CRTBias Trade Manager — Feature Checklist (Sandbox)
 
-**Role:** Sandbox / training ground for **Toto**. Build here first, then port clean copies to [Turtle-EA](https://github.com/Danieljacksonc33/Turtle-EA) (production name: Toto).
+> Full product story, entry rules, and status tables live in **[ROADMAP.md](ROADMAP.md)**.  
+> This file is the quick checkbox list. Keep both in sync when you push.
 
-Same product vision as Toto. Checkboxes = full EA. Update + push so GitHub tracks progress.
+**Sandbox for:** [Toto / Turtle-EA](https://github.com/Danieljacksonc33/Turtle-EA)
 
 Legend: `[x]` done · `[~]` partial · `[ ]` not done
 
 ---
 
-## How the EA is meant to work
+## Entry summary
 
-1. **Bias** from Weekly (primary) or Daily — breakout / sweep rules.
-2. **Drawn liquidity** = tip of the active direction; deeper DOL2 next to it.
-3. **Sessions (New York clock)** — trading windows:
-   - London: **02:00–03:59**
-   - London Break: **05:00–07:59**
-   - New York: **09:00–11:59**
-4. **London candle mark** at **0:45 CST/CDT** (M15).
-5. **True Open** — CRT entries must respect true open.
-6. **Setup → Entry → Exit → Trade / Risk**, plus **news**, **SMT**, **spread**, **alerts**, **multi-pair dashboard**.
+| Entry | Trigger | Filters | Target |
+|-------|---------|---------|--------|
+| **1 — CRT** | Sweep → close inside → key zone → CISD | Bias or Ret · *(session + true open still to hard-gate)* | CRT management |
+| **2 — Tap 1/2/3** | Tap Model One level **1, 2, or 3** in London / Break / NY | Quarterly line (sell: above → sell; buy: below → buy) | **Weekly DOL** |
 
 ---
 
-## Module checklist
+## Checklist
 
-### 1. Bias
-- [x] Weekly / Daily / Monthly TF (default Weekly)
-- [x] Break → Bias bullish / bearish
-- [x] Sweep + break → Bias change (mirrored)
-- [x] Bias vs Ret Bias panel
-- [x] Take gate: setup must match Bias **or** Ret; both Waiting → no take
+### Done in sandbox
+- [x] Bias + Ret + take alignment
+- [x] DOL ladder
+- [x] Entry 1 — CRT / CISD
+- [x] Exit + trade management
+- [x] Risk
+- [x] News (HIGH, Central alert)
+- [x] Spread
+- [x] Session shades
+- [x] True open drawing
+- [x] London 0:45 CST + levels 1/2/3
+- [x] Multi-pair scan / dashboard
+- [x] Alerts (CRT + news)
 
-### 2. Drawn liquidity (DOL)
-- [x] DOL tip + DOL ladder / tap-rotate on Turtle bias copy
-- [ ] Broader HTF LiqTap-style drawn liquidity (file exists but disconnected)
-
-### 3. Setup
-- [x] CRT confirmation path (scanner + state machine + key levels)
-- [x] Midnight Central arm / setup lines
-- [~] Model One London confirm; London Break / NY session bodies still stubs
-
-### 4. Entry
-- [x] CRT path: sweep → close inside → key zone (FVG / S/R / OC) → CISD / Model 1A/1B
-- [ ] Gate: **True Open** side filter in `Take()`
-- [ ] Gate: **session windows** in `Take()` (TradeTime exists; shades only today)
-- [ ] Second entry type (spec incomplete — capture next)
-
-### 5. Exit
-- [x] TP1 / TP2 / BE / trail / Model 1B lock rules
-
-### 6. Trade management
-- [x] Live partials, BE, trail, pending cancel / CF helpers
-
-### 7. Risk management
-- [x] Deposit brackets + risk-per-entry lot sizing
-
-### 8. News
-- [x] HIGH (red-folder) only; ± window no take; pre-news BE
-- [x] Alert format: pair — currency event @ Central time — no trade B/A
-
-### 9. SMT divergence
-- [ ] Not started
-
-### 10. Time / Sessions
-- [x] Shades: London / London Break / New York (NY clock)
-- [ ] Hard take gate from those windows (`Allow()` unused)
-
-### 11. Alerts
-- [x] CRT / setup / CISD alerts + news alerts
-- [ ] Any remaining product-specific alert types TBD
-
-### 12. Spread
-- [x] Spread vs stop + Central afternoon blackout
-
-### 13. True Open
-- [x] Quarterly / session true open drawing
-- [ ] Entry filter wired to Take
-
-### 14. London 0:45 CST candle
-- [x] Gold M15 + H4 1/2/3 Model One marks
-
-### 15. Multi-pair / Dashboard
-- [x] Built-in watch scanner + dashboard / sheet hooks
+### Remaining
+- [ ] Entry 2 — tap 1/2/3 + quarterly + session; TP = weekly DOL
+- [ ] Session hard take gate
+- [ ] True open hard entry filter
+- [ ] SMT divergence
+- [ ] Port proven modules → Toto
 
 ---
 
-## Port priority → Toto
+## Do next
 
-When a sandbox item is solid, port then tick Turtle `FEATURES.md`:
+1. **Entry 2** (highest priority)  
+2. Hard gates: session + true open on Entry 1 and 2  
+3. SMT  
+4. Port → Toto · tick [ROADMAP.md](ROADMAP.md) · push  
 
-1. Session **take gate** (after shades already match)
-2. True Open **entry filter**
-3. SMT divergence
-4. Second entry type (once fully specified)
-5. Any DOL / LiqTap product decisions
-
----
-
-## Open questions
-
-1. Exact **second entry** type (voice note cut off).
-2. Exact buy/sell **True Open** side wording.
-3. Confirm sessions become **hard gates** (yes per plan).
-4. DOL ladder alone vs restored LiqTap levels.
-
----
-
-*Last audit: 2026-12-11 — update checkboxes when features land.*
+*Updated: 2026-12-11*
