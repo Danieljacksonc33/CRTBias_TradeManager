@@ -6,6 +6,9 @@
 #define CRT_XML_LOG_MQH
 
 #include "CRT_Types.mqh"
+#include "CRT_JournalSeal.mqh"
+
+string CRT_ChartSymbolSuffix();
 
 input group "=== CRT CSV journal (VPS) ==="
 input bool   InpCrtXmlLog    = true;                  // Write CRT_Bias_Journal.csv
@@ -14,6 +17,7 @@ input int    InpCrtXmlBatch  = 10;                    // Summary every N closed 
 input bool   InpCrtJournalSheet = true;               // Push rows to Google Sheet (view on PC)
 input bool   InpCrtXmlVpsOnly = true;                 // ONLY VPS writes journal+sheet (PC never)
 input bool   InpCrtJournalFresh = false;              // true = wipe journal once per terminal start
+input bool   InpCrtJournalAutoSealExclusive = false;  // Confirm all OTE senders use this gate; other terminals fenced
 
 #define CRT_XML_MAX 256
 #define CRT_XML_OWNER_GV   "CRT_XML_OWNER_CHART"
@@ -48,6 +52,12 @@ struct SCRTXmlTrade
    datetime entryTime;     // retest/fill time (broker) → EntryCST on sheet
    double   entryPrice;
    double   slPrice;
+   string   brokerAccount;
+   string   brokerSymbol;
+   int      brokerMask;
+   bool     brokerUncertain;
+   bool     brokerEvidenceKnown;
+   ulong    brokerPos1, brokerOrder1, brokerPos2, brokerOrder2;
    bool     used;
 };
 
@@ -59,6 +69,7 @@ bool         g_crtXmlLoaded = false;
 bool         g_crtXmlIsWriter = false;
 string       g_crtXmlSummaries = "";
 datetime     g_crtXmlLastHeartbeat = 0;
+bool         g_crtXmlBrokerDirty = true;
 
 string CRT_XmlTurtleSoupColour(const double open, const double close)
 {
@@ -115,7 +126,7 @@ string CRT_XmlTpOutcome(const string base, const double rr)
 
 void CRT_XmlMirrorSheet(const SCRTXmlTrade &t)
 {
-   if(!InpCrtJournalSheet || !InpCrtSheetEnable)
+   if(!InpCrtJournalSheet || !InpCrtSheetEnable || t.brokerAccount == "")
       return;
    // Id already has pair+TF — no separate Pair/TF columns.
    CRT_JournalSheetPush(t.id, t.bias, t.structure, t.trend,
@@ -239,10 +250,15 @@ string CRT_XmlPrice(const double v, const int digits)
 
 int CRT_XmlFind(const string id)
 {
+   const string account = CRT_JournalAccountKey();
    for(int i = 0; i < g_crtXmlCount; i++)
    {
       if(g_crtXml[i].used && g_crtXml[i].id == id)
+      {
+         if(g_crtXml[i].brokerAccount != "" && g_crtXml[i].brokerAccount != account)
+            continue;
          return(i);
+      }
    }
    return(-1);
 }
@@ -408,12 +424,18 @@ bool CRT_XmlLoadFromDisk()
                                               : (n > 12 ? CRT_XmlParseTime(p[12]) : 0));
       g_crtXml[idx].entryPrice = 0.0;
       g_crtXml[idx].slPrice = 0.0;
+      g_crtXml[idx].brokerAccount = CRT_JournalMarkerAccount(g_crtXml[idx].comment,
+                                         g_crtXml[idx].brokerMask, g_crtXml[idx].brokerSymbol);
+      g_crtXml[idx].brokerUncertain = false;
+      g_crtXml[idx].brokerEvidenceKnown = CRT_JournalMarkerEvidence(g_crtXml[idx].comment,
+         g_crtXml[idx].brokerMask, g_crtXml[idx].brokerPos1, g_crtXml[idx].brokerOrder1,
+         g_crtXml[idx].brokerPos2, g_crtXml[idx].brokerOrder2);
       g_crtXml[idx].hitTp = false;
       g_crtXml[idx].failed = false;
       if(g_crtXml[idx].outcome == "")
          g_crtXml[idx].outcome = "open";
       // Legacy: SL Hit + TP1/BE runner comment → rewrite as BE (keep RR if still in comment).
-      if(StringFind(g_crtXml[idx].outcome, "SL Hit") == 0)
+      if(g_crtXml[idx].brokerAccount == "" && StringFind(g_crtXml[idx].outcome, "SL Hit") == 0)
       {
          const string cmt = g_crtXml[idx].comment;
          if(StringFind(cmt, "SL after TP1") >= 0 ||
@@ -425,7 +447,7 @@ bool CRT_XmlLoadFromDisk()
             g_crtXml[idx].comment = g_crtXml[idx].outcome + " — runner stopped at entry";
          }
       }
-      else if(g_crtXml[idx].outcome == "BE")
+      else if(g_crtXml[idx].brokerAccount == "" && g_crtXml[idx].outcome == "BE")
       {
          // Upgrade bare BE if RR tags survived in Comment.
          const string beFull = CRT_XmlBeOutcomeFromComment(g_crtXml[idx].comment);
@@ -458,11 +480,14 @@ bool CRT_XmlLoadFromDisk()
    return(loaded >= 0);
 }
 
+#include "CRT_JournalXmlIntegration.mqh"
+
 bool CRT_XmlRewrite()
 {
    if(!CRT_XmlCanWrite())
       return(false);
 
+   CRT_XmlBrokerRefreshAll();
    const int h = CRT_XmlOpenWrite();
    if(h == INVALID_HANDLE)
       return(false);
@@ -599,10 +624,19 @@ void CRT_XmlCloseTrade(const int idx, const string outcome, const string comment
    if(!CRT_XmlIsLiveOutcome(g_crtXml[idx].outcome))
       return;
 
+   CRT_XmlBrokerRefreshOne(idx);
+   if(g_crtXml[idx].brokerMask != 0 || g_crtXml[idx].brokerUncertain)
+   {
+      CRT_XmlRewrite();
+      CRT_XmlMirrorSheet(g_crtXml[idx]);
+      return;
+   }
    g_crtXml[idx].outcome = outcome;
    g_crtXml[idx].closedTime = TimeCurrent();
    if(comment != "")
       g_crtXml[idx].comment = comment;
+   if(g_crtXml[idx].brokerAccount != "")
+      g_crtXml[idx].comment = "setup observation (not a broker result): " + g_crtXml[idx].comment;
    if(StringFind(outcome, "SL Hit") == 0)
       g_crtXml[idx].failed = true;
    // "BE -M1A-…" is break-even stop after TP1 — not failed, not a TP close.
@@ -618,16 +652,23 @@ void CRT_XmlCloseTrade(const int idx, const string outcome, const string comment
    CRT_XmlMaybeSummary();
 }
 
+void CRT_XmlTradeChanged()
+{
+   g_crtXmlBrokerDirty = true;
+}
+
 // Call from timer: keep CSV fresh on the writer host; remind where the file lives.
 void CRT_XmlHeartbeat()
 {
    if(!CRT_XmlCanWrite())
       return;
    const datetime now = TimeCurrent();
-   if(g_crtXmlLastHeartbeat != 0 && (now - g_crtXmlLastHeartbeat) < 120)
+   if(!g_crtXmlBrokerDirty && g_crtXmlLastHeartbeat != 0 && (now - g_crtXmlLastHeartbeat) < 120)
       return;
+   g_crtXmlBrokerDirty = false;
    g_crtXmlLastHeartbeat = now;
    CRT_XmlRewrite();
+   CRT_XmlMaybeSummary();
    PrintFormat("CRT CSV heartbeat | rows=%d | Common\\Files\\%s | host=%s",
                g_crtXmlCount, CRT_XmlFileName(),
                (TerminalInfoInteger(TERMINAL_VPS) ? "VPS (not on your PC folder)" : "LOCAL"));
@@ -742,7 +783,7 @@ void CRT_XmlBiasOpen(const string pair, const string tfSpoken,
                      const double crtHigh, const double crtLow,
                      const double sweepOpen = 0.0, const double sweepClose = 0.0,
                      const string structure = "", const string trend = "",
-                     const string keyLvl = "")
+                     const string keyLvl = "", const string brokerSymbol = "")
 {
    if(!CRT_XmlCanWrite() || pair == "" || confT <= 0)
       return;
@@ -757,7 +798,7 @@ void CRT_XmlBiasOpen(const string pair, const string tfSpoken,
       // Drop oldest closed to make room
       for(int i = 0; i < g_crtXmlCount; i++)
       {
-         if(g_crtXml[i].used && g_crtXml[i].outcome != "open")
+         if(g_crtXml[i].used && !CRT_XmlIsLiveOutcome(g_crtXml[i].outcome))
          {
             g_crtXml[i].used = false;
             break;
@@ -800,7 +841,7 @@ void CRT_XmlBiasOpen(const string pair, const string tfSpoken,
    g_crtXml[idx].cisdConfirmTime = 0;
    g_crtXml[idx].keyLvl = keyLvl;
    // Sweeper already carries CISD+confirm path — never "waiting CISD".
-   g_crtXml[idx].comment = "setup Complete waiting to be tagged";
+   g_crtXml[idx].comment = "Ready to enter";
    g_crtXml[idx].hitTp = false;
    g_crtXml[idx].failed = false;
    g_crtXml[idx].outcome = "open";
@@ -808,6 +849,13 @@ void CRT_XmlBiasOpen(const string pair, const string tfSpoken,
    g_crtXml[idx].entryTime = 0;
    g_crtXml[idx].entryPrice = 0.0;
    g_crtXml[idx].slPrice = 0.0;
+   g_crtXml[idx].brokerAccount = CRT_JournalAccountKey();
+   g_crtXml[idx].brokerSymbol = (brokerSymbol != "" ? brokerSymbol : pair + CRT_ChartSymbolSuffix());
+   g_crtXml[idx].brokerMask = 0;
+   g_crtXml[idx].brokerUncertain = false;
+   g_crtXml[idx].brokerEvidenceKnown = true;
+   g_crtXml[idx].brokerPos1 = 0; g_crtXml[idx].brokerOrder1 = 0;
+   g_crtXml[idx].brokerPos2 = 0; g_crtXml[idx].brokerOrder2 = 0;
    CRT_XmlRewrite();
    CRT_XmlMirrorSheet(g_crtXml[idx]);
 }
@@ -922,9 +970,40 @@ string CRT_XmlDualBeOutcome(const double entry, const double slA, const double s
    return(StringFormat("BE -M1A-1:%d,M1B-1:%d", rrA, rrB));
 }
 
+string CRT_XmlOteTp1Comment(const double entry, const double sl, const double mid)
+{
+   return("TP1 hit (chart observation)");
+}
+
+string CRT_XmlOteFullTpComment(const double entry, const double sl,
+                               const double full, const bool hadTp1)
+{
+   const string body = "Full TP hit (chart observation)";
+   return(hadTp1 ? body + " after TP1" : body);
+}
+
+string CRT_XmlOteBeOutcome(const double entry, const double sl, const double mid)
+{
+   return("Midpoint stop (chart observation)");
+}
+
 // Recover BE -M1A-1:X,M1B-1:Y from a TP1/Full comment that still has tags.
 string CRT_XmlBeOutcomeFromComment(const string comment)
 {
+   int pOte = StringFind(comment, "OTE:1:");
+   int offset = 6;
+   if(pOte < 0)
+   {
+      pOte = StringFind(comment, "OTE-1:");
+      offset = 6;
+   }
+   if(pOte >= 0)
+   {
+      const int rr = (int)StringToInteger(StringSubstr(comment, pOte + offset, 4));
+      if(rr > 0)
+         return(StringFormat("BE -OTE-1:%d", rr));
+   }
+
    // TP1 hit[M1A:1:2,M1B:1:1] …  or  Full TP hit[M1A:1:…]  or  BE -M1A-1:2,M1B-1:1
    int pA = StringFind(comment, "M1A:1:");
    int pB = StringFind(comment, "M1B:1:");
@@ -972,9 +1051,8 @@ void CRT_XmlMarkTp1Banked(const string pair, const string tfSpoken, const dateti
       const double mid = (g_crtXml[idx].crtHigh > g_crtXml[idx].crtLow)
                          ? (g_crtXml[idx].crtLow + (g_crtXml[idx].crtHigh - g_crtXml[idx].crtLow) * 0.5)
                          : 0.0;
-      g_crtXml[idx].comment = CRT_XmlDualTp1Comment(g_crtXml[idx].entryPrice,
-                                                    g_crtXml[idx].slPrice,
-                                                    g_crtXml[idx].slPrice, mid);
+      g_crtXml[idx].comment = CRT_XmlOteTp1Comment(g_crtXml[idx].entryPrice,
+                                                   g_crtXml[idx].slPrice, mid);
    }
    CRT_XmlRewrite();
    CRT_XmlMirrorSheet(g_crtXml[idx]);
@@ -999,8 +1077,8 @@ void CRT_XmlMarkTpFull(const string pair, const string tfSpoken, const datetime 
    const string tpOut = CRT_XmlTpOutcome("TP Hit", rr);
    string note = commentOverride;
    if(note == "")
-      note = CRT_XmlDualFullTpComment(g_crtXml[idx].entryPrice, g_crtXml[idx].slPrice,
-                                      g_crtXml[idx].slPrice, full, hadTp1);
+      note = CRT_XmlOteFullTpComment(g_crtXml[idx].entryPrice,
+                                     g_crtXml[idx].slPrice, full, hadTp1);
    if(hadM1aSl && StringFind(note, "M1A SL") < 0)
       note = note + " (M1A SL earlier, M1B runner)";
    CRT_XmlCloseTrade(idx, tpOut, note);
@@ -1094,21 +1172,32 @@ void CRT_XmlMarkFail(const string pair, const string tfSpoken, const datetime co
          const double mid = (g_crtXml[idx].crtHigh > g_crtXml[idx].crtLow)
             ? (g_crtXml[idx].crtLow + (g_crtXml[idx].crtHigh - g_crtXml[idx].crtLow) * 0.5)
             : 0.0;
-         beOut = CRT_XmlDualBeOutcome(g_crtXml[idx].entryPrice,
-                                      g_crtXml[idx].slPrice,
-                                      g_crtXml[idx].slPrice, mid);
+         beOut = CRT_XmlOteBeOutcome(g_crtXml[idx].entryPrice,
+                                     g_crtXml[idx].slPrice, mid);
       }
       // Keep RR in Comment so a later rewrite never loses it again.
       string note = commentOverride;
-      if(note == "" || StringFind(note, "M1A") < 0)
+      if(note == "" || (StringFind(note, "OTE") < 0 && StringFind(note, "M1A") < 0))
          note = beOut + " — runner stopped at entry";
       CRT_XmlCloseTrade(idx, beOut, note);
       return;
    }
    string slNote = commentOverride;
    if(slNote == "")
-      slNote = (hadM1aSl ? "M1A SL then M1B SL W/CISD" : "SL Hit W/CISD");
+      slNote = (hadM1aSl ? "M1A SL then M1B SL W/CISD" : "OTE SL Hit W/CISD");
    CRT_XmlCloseTrade(idx, "SL Hit", slNote);
+}
+
+void CRT_XmlMarkRuleClose(const string pair, const string tfSpoken,
+                          const datetime confT)
+{
+   if(!CRT_XmlCanWrite())
+      return;
+   const int idx = CRT_XmlFind(CRT_XmlMakeId(pair, tfSpoken, confT));
+   if(idx < 0 || !CRT_XmlIsLiveOutcome(g_crtXml[idx].outcome))
+      return;
+   CRT_XmlCloseTrade(idx, "Bias Rule Close",
+                     "Closed because active Bias/Ret no longer allowed its direction");
 }
 
 // M1A stop hit while M1B still live — update Outcome, keep row open for M1B.

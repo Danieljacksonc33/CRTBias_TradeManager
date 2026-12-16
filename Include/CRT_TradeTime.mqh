@@ -384,5 +384,13 @@ public:
    int NyEndMin()       const { return(m_nyEndMin); }
 };
 
+bool CRT_IsOteSweeperInSessionUtc(const datetime utc)
+{
+   if(utc <= 0)
+      return(false);
+   CCRTTradeTime sessions;
+   return(sessions.Allow(utc));
+}
+
 #endif
 //+------------------------------------------------------------------+

@@ -445,12 +445,12 @@ public:
    {
       SCRTDepositRisk riskInit;
       CRT_DepositRiskCalc(riskInit);
-      Print("CRTBias+Trademanager v3.07 | Turtle Bias copy | Take=", (InpTakeTrades ? "ON" : "OFF"),
+      Print("CRTBias+Trademanager v3.08 | Turtle Bias copy | Take=", (CRT_TakeTradesEnabled() ? "ON" : "OFF"),
             " | InitialDeposit=$", DoubleToString(riskInit.initialDeposit, 2),
             " ", CRT_RiskBracketLabel(riskInit.bracket),
             " TotalRisk=$", DoubleToString(riskInit.totalRisk, 2),
             " RiskPerEntry=$", DoubleToString(riskInit.riskPerEntry, 2),
-            " | Model1A/1B | TM=", (InpMTAEnable ? "ON" : "OFF"));
+            " | CRT OTE/OTE2 | TM=", (InpMTAEnable ? "ON" : "OFF"));
 
       const int n = Engine.BuildWatch();
       PrintFormat("Pair list resolved: %d symbol(s)", n);

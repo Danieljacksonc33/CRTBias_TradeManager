@@ -238,6 +238,19 @@ void CRT_SetupMarkSilent(const string symbol,
    CRT_AlertMarkSent(CRT_SetupFingerprint(symbol, tf, confT));
 }
 
+void CRT_TradeReadyNotify(const string msg, const string symbol,
+                          const ENUM_TIMEFRAMES tf, const datetime confT)
+{
+   if(!InpCRTAlertEnable || !CRT_AlertHostAllowed())
+      return;
+   const string fp = CRT_SetupFingerprint(symbol, tf, confT);
+   if(StringLen(fp) > 63 ||
+      (!GlobalVariableCheck(fp) && !GlobalVariableTemp(fp)) ||
+      !GlobalVariableSetOnCondition(fp, (double)MathMax(1, TimeCurrent()), 0.0))
+      return;
+   CRT_AlertFire(msg);
+}
+
 void CRT_SetupArm()
 {
    const datetime now = TimeCurrent();
@@ -581,8 +594,8 @@ void CRT_AlertInit(string &symbols[],
    if(!InpBallEnable)
       EventSetTimer(1);
 
-   CRT_AlertSeedAll(symbols, baseCfg, sweepPts, keyPts);
-   Print("CRT alerts ON | H3 H4 H6 H8 H12 D1 W1 MN1 | single-owner | VPS-only=",
+   g_crtAlertSeeded = true;
+   Print("CRT ready-trade and news alerts ON | VPS-only=",
          (InpCRTAlertVpsOnly ? "YES" : "NO"));
 }
 
@@ -605,7 +618,7 @@ void CRT_AlertOnTimer(string &symbols[],
       if(CRT_AlertClaimOwner())
       {
          g_crtAlertIsOwner = true;
-         CRT_AlertSeedAll(symbols, baseCfg, sweepPts, keyPts);
+         g_crtAlertSeeded = true;
          PrintFormat("CRT alerts: chart %s took over as owner", IntegerToString(ChartID()));
       }
       else
@@ -621,7 +634,7 @@ void CRT_AlertOnTimer(string &symbols[],
       return;
    g_crtAlertLastPollMs = nowMs;
 
-   CRT_AlertPoll(symbols, baseCfg, sweepPts, keyPts);
+   // Setup and bias observations are not ready-to-enter alerts.
 }
 
 #endif

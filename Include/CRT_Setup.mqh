@@ -264,14 +264,13 @@ public:
 
    bool Qualifies(const SCRTEntrySlot &s, const double tp) const
    {
-      // Always Model 1A + 1B — both SLs must sit on the correct side of entry.
-      if(s.entry <= 0.0 || s.sl <= 0.0 || s.slB <= 0.0 || tp <= 0.0)
+      if(s.entry <= 0.0 || s.oteSl <= 0.0 || tp <= 0.0)
          return(false);
 
       if(s.bias == CRT_BULLISH)
-         return(s.sl < s.entry && s.slB < s.entry && tp > s.entry);
+         return(s.oteSl < s.entry && tp > s.entry);
       if(s.bias == CRT_BEARISH)
-         return(s.sl > s.entry && s.slB > s.entry && tp < s.entry);
+         return(s.oteSl > s.entry && tp < s.entry);
       return(false);
    }
 

@@ -19,7 +19,7 @@ datetime CRT_QtoGmtFromParts(const int year, const int mon, const int day,
    d.hour = hour;
    d.min  = minute;
    d.sec  = 0;
-   return(StructToTime(d) + (TimeCurrent() - TimeGMT()));
+   return(StructToTime(d));
 }
 
 int CRT_QtoTzSeconds()

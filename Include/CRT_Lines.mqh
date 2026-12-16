@@ -615,6 +615,10 @@ void CRT_CisdMarkClear(const string symbol, const ENUM_TIMEFRAMES biasTf)
    ObjectDelete(0, "CRT_CISD_TP2_" + tag);
    ObjectDelete(0, "CRT_CISD_SL_" + tag);
    ObjectDelete(0, "CRT_CISD_SLB_" + tag);
+   ObjectDelete(0, "CRT_CISD_OTE1_" + tag);
+   ObjectDelete(0, "CRT_CISD_OTE1_LBL_" + tag);
+   ObjectDelete(0, "CRT_CISD_OTE2_" + tag);
+   ObjectDelete(0, "CRT_CISD_OTE2_LBL_" + tag);
 }
 
 // Delete every CISD box/arrow/TP/SL residue on the chart (all pairs/TFs).
@@ -661,6 +665,8 @@ void CRT_CisdMarkUpdate(const string symbol,
                         const double tp2Price,
                         const double slPrice,
                         const double slBPrice,
+                        const double ote1Price,
+                        const double ote2Price,
                         const bool active)
 {
    // Only paint on the chart that matches this pair.
@@ -732,6 +738,10 @@ void CRT_CisdMarkUpdate(const string symbol,
    const string tp2N = "CRT_CISD_TP2_" + tag;
    const string slN = "CRT_CISD_SL_" + tag;
    const string slBN = "CRT_CISD_SLB_" + tag;
+   const string ote1N = "CRT_CISD_OTE1_" + tag;
+   const string ote1Lbl = "CRT_CISD_OTE1_LBL_" + tag;
+   const string ote2N = "CRT_CISD_OTE2_" + tag;
+   const string ote2Lbl = "CRT_CISD_OTE2_LBL_" + tag;
    ObjectDelete(0, "CRT_CISD_TP_" + tag); // drop legacy single-TP ray
 
    const datetime tMid = t0 + (datetime)((t1 - t0) / 2);
@@ -825,6 +835,56 @@ void CRT_CisdMarkUpdate(const string symbol,
    }
    else
       ObjectDelete(0, slBN);
+
+   if(ote1Price > 0.0)
+   {
+      CRT_LinesEnsure(ote1N, t0, ote1Price, tRay, clrGold, 2);
+      CRT_CisdMarkBind(ote1N);
+      ObjectSetInteger(0, ote1N, OBJPROP_STYLE, STYLE_DASHDOT);
+      if(ObjectFind(0, ote1Lbl) < 0)
+      {
+         ObjectCreate(0, ote1Lbl, OBJ_TEXT, 0, tRay, ote1Price);
+         ObjectSetString(0, ote1Lbl, OBJPROP_FONT, "Arial Bold");
+         ObjectSetInteger(0, ote1Lbl, OBJPROP_FONTSIZE, 8);
+      }
+      CRT_CisdMarkBind(ote1Lbl);
+      ObjectSetInteger(0, ote1Lbl, OBJPROP_ANCHOR, ANCHOR_LEFT_LOWER);
+      ObjectSetInteger(0, ote1Lbl, OBJPROP_COLOR, clrGold);
+      ObjectSetString(0, ote1Lbl, OBJPROP_TEXT,
+                      "OTE1 " + DoubleToString(ote1Price,
+                          (int)SymbolInfoInteger(symbol, SYMBOL_DIGITS)));
+      ObjectMove(0, ote1Lbl, 0, tRay, ote1Price);
+   }
+   else
+   {
+      ObjectDelete(0, ote1N);
+      ObjectDelete(0, ote1Lbl);
+   }
+
+   if(ote2Price > 0.0)
+   {
+      CRT_LinesEnsure(ote2N, t0, ote2Price, tRay, clrMagenta, 2);
+      CRT_CisdMarkBind(ote2N);
+      ObjectSetInteger(0, ote2N, OBJPROP_STYLE, STYLE_DASHDOT);
+      if(ObjectFind(0, ote2Lbl) < 0)
+      {
+         ObjectCreate(0, ote2Lbl, OBJ_TEXT, 0, tRay, ote2Price);
+         ObjectSetString(0, ote2Lbl, OBJPROP_FONT, "Arial Bold");
+         ObjectSetInteger(0, ote2Lbl, OBJPROP_FONTSIZE, 8);
+      }
+      CRT_CisdMarkBind(ote2Lbl);
+      ObjectSetInteger(0, ote2Lbl, OBJPROP_ANCHOR, ANCHOR_LEFT_LOWER);
+      ObjectSetInteger(0, ote2Lbl, OBJPROP_COLOR, clrMagenta);
+      ObjectSetString(0, ote2Lbl, OBJPROP_TEXT,
+                      "OTE2 " + DoubleToString(ote2Price,
+                          (int)SymbolInfoInteger(symbol, SYMBOL_DIGITS)));
+      ObjectMove(0, ote2Lbl, 0, tRay, ote2Price);
+   }
+   else
+   {
+      ObjectDelete(0, ote2N);
+      ObjectDelete(0, ote2Lbl);
+   }
 
    ChartRedraw(0);
 }

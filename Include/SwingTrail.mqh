@@ -534,7 +534,8 @@ bool SwingTrailSuggestSl(const string sym,
                          const double ask,
                          const double point,
                          double &outSl,
-                         const datetime sinceTime = 0)
+                         const datetime sinceTime = 0,
+                         const bool retainApplied = false)
 {
    outSl = currentSl;
    if(sym == "" || point <= 0.0)
@@ -620,6 +621,8 @@ bool SwingTrailSuggestSl(const string sym,
    // Pending already applied (SL at/beyond) — ensure lines exist, then clear.
    if(g_st_pendOk && g_st_pendSym == sym && g_st_pendDir == dir)
    {
+      if(retainApplied && sinceTime > 0 && g_st_pendBosT < sinceTime)
+         return(false);
       const bool alreadyOn =
          (dir > 0 && currentSl > 0.0 &&
           currentSl + point * 0.5 >= g_st_pendSl) ||
@@ -630,7 +633,8 @@ bool SwingTrailSuggestSl(const string sym,
       {
          if(!g_st_pendDrawn)
             SwingTrailConfirmApplied(sym);
-         SwingTrailClearPending();
+         if(!retainApplied)
+            SwingTrailClearPending();
          return(false);
       }
 
@@ -654,7 +658,8 @@ bool SwingTrailSuggestSlForPosition(const string sym,
                                     const double ask,
                                     const double point,
                                     double &outSl,
-                                    const datetime sinceTime = 0)
+                                    const datetime sinceTime = 0,
+                                    const bool retainApplied = false)
 {
    const int dir = SwingTrailResolveDir(positionType);
    if(dir == 0)
@@ -662,7 +667,8 @@ bool SwingTrailSuggestSlForPosition(const string sym,
       outSl = currentSl;
       return(false);
    }
-   return(SwingTrailSuggestSl(sym, dir, currentSl, bid, ask, point, outSl, sinceTime));
+   return(SwingTrailSuggestSl(sym, dir, currentSl, bid, ask, point, outSl,
+                              sinceTime, retainApplied));
 }
 
 #endif // SWING_TRAIL_MQH

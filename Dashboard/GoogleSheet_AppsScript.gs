@@ -2,8 +2,7 @@
  * CRT Journal only — Google Apps Script
  * Deploy as Web App. Paste the /exec URL into InpCrtSheetUrl.
  *
- * Keeps a single sheet: "CRT Journal"
- * Deletes RatPoison / Missed / CRT / any other tabs.
+ * Writes the "CRT Journal" sheet without modifying unrelated tabs.
  */
 var JOURNAL_NAME = "CRT Journal";
 var CRT_JOURNAL_HEADER = [
@@ -16,26 +15,38 @@ var CRT_JOURNAL_ENTRY_COL = 13;   // Entry time (CST/CDT) — beside Comment
 function doGet(e) {
   // Browser: <your /exec URL>?action=refresh  → recolor Outcome (TP green / BE blue / SL red)
   //          <your /exec URL>?action=crt_journal_only
+  var lock = null;
+  var locked = false;
   try {
     var action = (e && e.parameter && e.parameter.action)
       ? String(e.parameter.action).toLowerCase()
       : "";
     var ssGet = SpreadsheetApp.getActiveSpreadsheet();
     if (action === "refresh" || action === "recolor") {
+      lock = LockService.getScriptLock();
+      locked = lock.tryLock(5000);
+      if (!locked) throw new Error("CRT journal is busy; retry the request");
       var shRef = journalSheet_(ssGet);
       ensureJournalHeader_(shRef);
       refreshCrtJournal_(shRef);
+      SpreadsheetApp.flush();
       return jsonOk_({ refreshed: true, via: "GET" });
     }
     if (action === "crt_journal_only" || action === "cleanup") {
+      lock = LockService.getScriptLock();
+      locked = lock.tryLock(5000);
+      if (!locked) throw new Error("CRT journal is busy; retry the request");
       keepJournalOnly_(ssGet);
       ensureJournalHeader_(journalSheet_(ssGet));
+      SpreadsheetApp.flush();
       return jsonOk_({ journalOnly: true, via: "GET" });
     }
   } catch (errGet) {
     return ContentService
       .createTextOutput(JSON.stringify({ ok: false, error: String(errGet) }))
       .setMimeType(ContentService.MimeType.JSON);
+  } finally {
+    if (locked) lock.releaseLock();
   }
   return ContentService.createTextOutput(
     "CRT Journal OK — deploy NEW version, then open ?action=refresh to recolor"
@@ -43,35 +54,42 @@ function doGet(e) {
 }
 
 function doPost(e) {
+  var lock = null;
+  var locked = false;
   try {
     var body = e.postData && e.postData.contents ? e.postData.contents : "{}";
     var data = JSON.parse(body);
     var ss = SpreadsheetApp.getActiveSpreadsheet();
     var action = String(data.action || "").toLowerCase();
 
-    // Always strip other tabs on every call.
-    keepJournalOnly_(ss);
+    lock = LockService.getScriptLock();
+    locked = lock.tryLock(5000);
+    if (!locked) throw new Error("CRT journal is busy; retry the request");
 
     if (action === "crt_journal") {
       writeCrtJournal_(ss, data.row || []);
+      SpreadsheetApp.flush();
       return jsonOk_();
     }
     if (action === "crt_journal_reset") {
       setupCrtJournal_(ss);
+      SpreadsheetApp.flush();
       return jsonOk_({ cleared: true });
     }
     if (action === "crt_journal_only" || action === "cleanup") {
-      keepJournalOnly_(ss);
       ensureJournalHeader_(journalSheet_(ss));
-      return jsonOk_({ journalOnly: true });
+      SpreadsheetApp.flush();
+      return jsonOk_({ journalReady: true });
     }
 
     // Ignore legacy actions (crt / missed / ratpoison) — journal only.
-    return jsonOk_({ ignored: action, journalOnly: true });
+    return jsonOk_({ ignored: action, journalReady: true });
   } catch (err) {
     return ContentService
       .createTextOutput(JSON.stringify({ ok: false, error: String(err) }))
       .setMimeType(ContentService.MimeType.JSON);
+  } finally {
+    if (locked) lock.releaseLock();
   }
 }
 
@@ -132,29 +150,33 @@ function keepJournalOnly_(ss) {
 }
 
 function journalSheet_(ss) {
-  keepJournalOnly_(ss);
   var sh = ss.getSheetByName(JOURNAL_NAME);
+  if (!sh) {
+    var sheets = ss.getSheets();
+    for (var i = 0; i < sheets.length; i++) {
+      if (isJournalName_(sheets[i].getName())) {
+        sh = sheets[i];
+        break;
+      }
+    }
+  }
   if (!sh) sh = ss.insertSheet(JOURNAL_NAME);
   return sh;
 }
 
 function ensureJournalHeader_(sh) {
+  if (sh.getMaxColumns() < CRT_JOURNAL_HEADER.length)
+    sh.insertColumnsAfter(sh.getMaxColumns(), CRT_JOURNAL_HEADER.length - sh.getMaxColumns());
   if (sh.getLastRow() === 0) {
     sh.appendRow(CRT_JOURNAL_HEADER);
   } else {
     sh.getRange(1, 1, 1, CRT_JOURNAL_HEADER.length).setValues([CRT_JOURNAL_HEADER]);
   }
-  while (sh.getMaxColumns() > CRT_JOURNAL_HEADER.length) {
-    sh.deleteColumn(CRT_JOURNAL_HEADER.length + 1);
-  }
-  if (sh.getMaxColumns() < CRT_JOURNAL_HEADER.length)
-    sh.insertColumnsAfter(sh.getMaxColumns(), CRT_JOURNAL_HEADER.length - sh.getMaxColumns());
 }
 
 function setupCrtJournal_(ss) {
   var sh = journalSheet_(ss);
   sh.clear();
-  sh.getRange(1, 1, 1, CRT_JOURNAL_HEADER.length).setValues([CRT_JOURNAL_HEADER]);
   ensureJournalHeader_(sh);
 }
 
@@ -178,7 +200,8 @@ function centralFromUtc_(raw) {
 function writeCrtJournal_(ss, row) {
   // row: Time, Id, Side, Bias, Ret Bias, Turtlesouper, CISD, CISD_TF,
   //      CISDConfirmed, KeyLvl, Outcome, EntryUtc, Comment
-  if (!row || row.length < 5) return;
+  if (!Array.isArray(row) || row.length !== 13 || !String(row[1] || "").trim())
+    throw new Error("Invalid CRT journal row");
   var sh = journalSheet_(ss);
   ensureJournalHeader_(sh);
   var when = centralFromUtc_(row[0]);
@@ -213,38 +236,11 @@ function journalFindId_(sh, id) {
   if (!id) return -1;
   var last = sh.getLastRow();
   if (last < 2) return -1;
-  var vals = sh.getRange(2, 3, last, 3).getValues();
+  var vals = sh.getRange(2, 3, last - 1, 1).getValues();
   for (var i = 0; i < vals.length; i++) {
     if (String(vals[i][0]) === id) return i + 2;
   }
   return -1;
-}
-
-function isJournalBlock_(sh, r) {
-  return String(sh.getRange(r, 2).getValue() || "").toLowerCase() === "block";
-}
-
-// Pull M1A/M1B RR from comment like "TP1 hit[M1A:1:2,M1B:1:1]..."
-function beOutcomeFromComment_(comment) {
-  var c = String(comment || "");
-  var m = c.match(/M1A\s*:\s*1\s*:\s*(\d+)\s*,\s*M1B\s*:\s*1\s*:\s*(\d+)/i);
-  if (m) return "BE -M1A-1:" + m[1] + ",M1B-1:" + m[2];
-  m = c.match(/M1A-1:(\d+)\s*,\s*M1B-1:(\d+)/i);
-  if (m) return "BE -M1A-1:" + m[1] + ",M1B-1:" + m[2];
-  return "BE";
-}
-
-function looksLikeBeStop_(outcome, comment) {
-  var o = String(outcome || "").toLowerCase();
-  var c = String(comment || "").toLowerCase();
-  if (o.indexOf("be") === 0) return false; // already BE
-  if (o.indexOf("sl") !== 0 && o.indexOf("sl hit") !== 0) return false;
-  // Old EA wrote Outcome=SL Hit + comment about TP1/BE runner stop
-  if (c.indexOf("sl after tp1") >= 0) return true;
-  if (c.indexOf("be after tp1") >= 0) return true;
-  if (c.indexOf("runner stopped") >= 0) return true;
-  if (c.indexOf("tp1 hit") >= 0 && c.indexOf("runner") >= 0) return true;
-  return false;
 }
 
 function paintOutcomeCell_(cell, outcome) {
@@ -277,38 +273,14 @@ function refreshCrtJournal_(sh) {
   var last = sh.getLastRow();
   if (last < 2) return;
 
-  for (var r = last; r >= 2; r--) {
-    if (isJournalBlock_(sh, r)) sh.deleteRow(r);
-  }
-
-  last = sh.getLastRow();
-  if (last < 2) return;
-
   var outCol = CRT_JOURNAL_OUTCOME_COL; // 12
-  var commentCol = 14; // Comment
-  var outcomes = sh.getRange(2, outCol, last, outCol).getValues();
-  var comments = sh.getRange(2, commentCol, last, commentCol).getValues();
+  var outcomes = sh.getRange(2, outCol, last - 1, 1).getValues();
   var tradeRows = [];
   for (var i = 0; i < outcomes.length; i++) {
     var row = i + 2;
     var outcome = String(outcomes[i][0] || "");
-    var comment = String(comments[i][0] || "");
     var ol = outcome.toLowerCase();
     if (ol === "" || ol === "block" || ol === "open") continue;
-
-    // Rewrite old "SL Hit" that were really BE-after-TP1 → BE (+ RR if still in Comment).
-    // Note: old EA overwrote Comment with "SL after TP1…" and deleted M1A/M1B tags —
-    // those RR numbers cannot be invented; only recovered if tags still exist.
-    if (looksLikeBeStop_(outcome, comment) ||
-        (ol === "be" && beOutcomeFromComment_(comment) !== "BE")) {
-      var beOut = beOutcomeFromComment_(comment);
-      if (beOut === "BE" && ol.indexOf("be -m1a") === 0) beOut = outcome; // keep existing tags
-      outcome = beOut;
-      sh.getRange(row, outCol).setValue(outcome);
-      sh.getRange(row, commentCol).setValue(outcome + " — runner stopped at entry");
-      comments[i][0] = outcome + " — runner stopped at entry";
-      outcomes[i][0] = outcome;
-    }
 
     tradeRows.push(row);
     sh.getRange(row, 1).setValue((tradeRows.length - 1) % 10 + 1);
@@ -317,7 +289,7 @@ function refreshCrtJournal_(sh) {
 }
 
 // Manual: Extensions → Apps Script → select refreshOutcomeColors → Run
-// Converts old SL-after-TP1 rows to BE and paints TP green / BE blue / SL red.
+// Paints TP green / BE blue / SL red without changing outcomes.
 function refreshOutcomeColors() {
   var ss = SpreadsheetApp.getActiveSpreadsheet();
   var sh = journalSheet_(ss);

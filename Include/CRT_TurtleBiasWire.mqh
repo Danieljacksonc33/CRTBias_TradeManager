@@ -167,8 +167,10 @@ private:
       PlaceLabel(CRT_TB_N_TK, nameX, y, nameClr, "Take");
       EnsureLabel(CRT_TB_V_TK);
       PlaceLabel(CRT_TB_V_TK, valX, y,
-                (InpTakeTrades ? takeOn : takeOff),
-                (InpTakeTrades ? "On" : "Off"));
+                (((bool)MQLInfoInteger(MQL_TESTER) ? InpTesterTakeTrades :
+                  InpTakeTrades) ? takeOn : takeOff),
+                (((bool)MQLInfoInteger(MQL_TESTER) ? InpTesterTakeTrades :
+                  InpTakeTrades) ? "On" : "Off"));
       y += row;
 
       EnsureLabel(CRT_TB_SEP);
@@ -295,16 +297,22 @@ public:
       eng.Deinit();
    }
 
-   // Silent per-symbol Bias/Ret dirs for Take gate (+1 bull, -1 bear, 0 none).
-   void Dirs(const string symbol, const ENUM_TIMEFRAMES biasTf,
+   // Silent per-symbol Bias/Ret dirs. False means history is not ready.
+   bool Dirs(const string symbol, const ENUM_TIMEFRAMES biasTf,
              int &biasDir, int &retDir)
    {
       biasDir = 0;
       retDir = 0;
+      const string sym = (symbol == "" ? _Symbol : symbol);
+      const ENUM_TIMEFRAMES tf = TurtleBiasTfNormalize(biasTf);
+      if(!SymbolSelect(sym, true) || Bars(sym, tf) < 3 ||
+         iTime(sym, tf, 1) <= 0)
+         return(false);
+
       STurtleContext tmp;
       TurtleContextClear(tmp);
-      tmp.symbol = symbol;
-      tmp.biasTf = TurtleBiasTfNormalize(biasTf);
+      tmp.symbol = sym;
+      tmp.biasTf = tf;
       CTurtleBiasEngine eng;
       eng.SetDrawVisuals(false);
       eng.Init();
@@ -318,6 +326,7 @@ public:
       else if(tmp.retKind == TURTLE_KIND_RET_BEAR)
          retDir = -1;
       eng.Deinit();
+      return(true);
    }
 };
 

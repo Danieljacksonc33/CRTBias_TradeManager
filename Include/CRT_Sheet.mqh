@@ -115,7 +115,7 @@ bool CRT_JournalSheetReset()
    return(ok);
 }
 
-// Delete every sheet except CRT Journal.
+// Ensure the CRT Journal sheet exists.
 bool CRT_JournalSheetOnly()
 {
    if(!InpCrtSheetEnable || MQLInfoInteger(MQL_TESTER))
@@ -125,7 +125,7 @@ bool CRT_JournalSheetOnly()
    const string body = "{\"action\":\"crt_journal_only\"}";
    const bool ok = CRT_SheetHttpPost(InpCrtSheetUrl, body);
    if(ok)
-      Print("CRT sheet — kept CRT Journal only (other tabs removed)");
+      Print("CRT sheet — CRT Journal ready");
    return(ok);
 }
 

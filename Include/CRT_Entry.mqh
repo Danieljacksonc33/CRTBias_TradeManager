@@ -1,19 +1,22 @@
 //+------------------------------------------------------------------+
-//| CRT_Entry.mqh — CISD entry. Both directions.                     |
+//| CRT_Entry.mqh — CISD OTE entry implementation.                   |
 //| CISD + confirm form on LTF INSIDE the HTF sweeper window.        |
-//| After sweeper closes: retest entry (Model 1A + Model 1B).        |
-//| Model 1A/1B share entry; SL differs (CISD vs sweeper extreme).   |
-//| Buy: wick>body → entry=body top, SL1A=CISD low; else entry=CISD  |
-//| high, SL1A=body bottom (bull open / bear close). SL1B=sweeper low|
-//| Sell mirrored. Take only if M1B ≥1:3 to TP2. M1A 1:4R before mid|
-//| → BE both. Mid: M1A≥1:4 → SwingTrail (no bank); else TP1 50%+BE.|
-//| M1A SL + M1B live: at 1:2.5R lock SL→1:2R → TP2.                 |
-//| CISD ≥M15: H3/H4/H6→15m only; D1→H4 (H1 fallback).               |
+//| OTE retests after sweeper close; OTE2 enters on confirm close.   |
+//| OTE stop: sweeper extreme. Require OTE2 RR >= 1:2 to C1 mid.   |
+//| At midpoint both legs trail and their stops move to midpoint.   |
+//| CISD ≥M15; H1/H2 use M5. D1→H4 (H1 fallback).                    |
 //+------------------------------------------------------------------+
 #ifndef CRT_ENTRY_MQH
 #define CRT_ENTRY_MQH
 
 #include "CRT_Risk.mqh"
+#include "CRT_OteRisk.mqh"
+#include "CRT_OtePriceBand.mqh"
+#include "CRT_OteFresh.mqh"
+#include "CRT_OteGate.mqh"
+#include "CRT_OtePendingGuard.mqh"
+#include "CRT_OteMidStop.mqh"
+#include "CRT_JournalSeal.mqh"
 
 #define CRT_ENTRY_MAX 512
 
@@ -29,8 +32,7 @@ struct SCRTEntrySlot
    double          sweeperHigh;
    double          sweeperLow;
    double          edge;
-   double          sl;         // Model 1A stop
-   double          slB;        // Model 1B stop (sweeper extreme)
+   double          oteSl;      // Sweeper extreme stop
    double          touchTop;
    double          touchBot;
    datetime        cisdTime;
@@ -41,19 +43,30 @@ struct SCRTEntrySlot
    double          cisdClose;
    bool            cisdClosed;
    bool            ready;
-   double          entry;      // Model 1A + 1B shared entry
+   double          entry;      // CISD wick/body entry
    datetime        passTime;
    datetime        retestTime; // first touch of entry after sweeper close
    bool            played;
    bool            tagged;
-   bool            taken;
+   bool            taken;       // OTE retest entry placed
+   bool            ote2Taken;   // confirmation-close entry placed
+   bool            oteLimitAttempted;
+   bool            ote2LimitAttempted;
+   double          ote2FillPrice;
+   double          ote2ReferencePrice;
+   bool            ote2RiskChecked;
+   bool            ote2RiskQualified;
+   double          readySignalPrice;
+   datetime        ote2Time;
+   datetime        ote2OrderTry;
+   bool            ote2LateLogged;
    double          fillPrice; // live fill (BE after TP1)
    bool            tp1Done;   // TP1 banked (50%) + SL→entry
+   ulong           tp1BankedTicket1;
+   ulong           tp1BankedTicket2;
    datetime        tp1Time;   // when TP1 banked (BE SL arms from here)
-   bool            earlyBe;   // M1A hit 1:4R before mid → both SL→entry
-   bool            midTrail;  // mid hit with M1A ≥1:4 — trail, no 50% bank
-   bool            m1aSlHit;  // Model 1A stopped; M1B may still be live
-   bool            m1bLockDone; // M1B SL locked to 1:2 after 1:2.5R
+   bool            midBeDone; // both CRT entries moved to BE at C1 mid
+   bool            midTrail;  // midpoint hit — trail, no partial close
    datetime        orderTry;
    bool            logged;
    bool            sheetSent;
@@ -160,16 +173,26 @@ bool CRT_SpanIsOpen(const datetime brokerOpen, const datetime brokerEnd)
    return(true);
 }
 
+#ifndef CRT_TRADE_MAGIC
 #define CRT_TRADE_MAGIC 880011
+#endif
 
 // Defined in CRT_News.mqh (included from CRT_Objects after this file).
 bool CRT_NewsBlocksTake(const string symbol);
+bool CRT_IsOteSweeperInSessionUtc(const datetime utc);
 
 bool CRT_IsExecutionHost()
 {
    if((bool)MQLInfoInteger(MQL_TESTER))
       return(true);
    return((bool)TerminalInfoInteger(TERMINAL_VPS));
+}
+
+bool CRT_TakeTradesEnabled()
+{
+   if((bool)MQLInfoInteger(MQL_TESTER))
+      return(InpTesterTakeTrades);
+   return(InpTakeTrades);
 }
 
 // Risk $ targets: CRT_Risk.mqh (InitialDeposit brackets). Do not use balance here.
@@ -286,9 +309,8 @@ bool CRT_SymbolHasPosition(const string symbol)
          continue;
       if(PositionGetString(POSITION_SYMBOL) != symbol)
          continue;
-      if((ulong)PositionGetInteger(POSITION_MAGIC) != CRT_TRADE_MAGIC)
-         continue;
-      return(true);
+      if((ulong)PositionGetInteger(POSITION_MAGIC) == CRT_TRADE_MAGIC)
+         return(true);
    }
    return(false);
 }
@@ -321,8 +343,18 @@ bool CRT_FindCrtPosition(const string symbol, ulong &ticket, double &volume,
 }
 
 // Close half the CRT position (lot-step safe). Returns closed volume.
-double CRT_CloseHalfPosition(const string symbol, const ulong ticket, const double volume)
+string CRT_Tp1TicketBankKey(const ulong ticket)
 {
+   return("CRT_TP1_" +
+          IntegerToString((long)AccountInfoInteger(ACCOUNT_LOGIN)) + "_" +
+          IntegerToString((long)CRT_TRADE_MAGIC) + "_" +
+          IntegerToString((long)ticket));
+}
+
+double CRT_CloseHalfPosition(const string symbol, const ulong ticket,
+                             const double volume, bool &skippedOut)
+{
+   skippedOut = false;
    if(ticket == 0 || volume <= 0.0)
       return(0.0);
    const double minL = SymbolInfoDouble(symbol, SYMBOL_VOLUME_MIN);
@@ -338,40 +370,61 @@ double CRT_CloseHalfPosition(const string symbol, const ulong ticket, const doub
    {
       // Cannot leave a valid runner — skip partial (full size runs to TP2).
       if(volume < minL * 2.0 - 1.0e-8)
+      {
+         skippedOut = true;
          return(0.0);
+      }
       half = CRT_NormalizeLots(symbol, volume - minL);
       if(half < minL)
+      {
+         skippedOut = true;
          return(0.0);
+      }
    }
 
    g_cf_trade.SetExpertMagicNumber(CRT_TRADE_MAGIC);
    g_cf_trade.SetDeviationInPoints(InpSlippagePoints);
    g_cf_trade.SetTypeFillingBySymbol(symbol);
-   if(!g_cf_trade.PositionClosePartial(ticket, half))
+   const bool sent = g_cf_trade.PositionClosePartial(ticket, half);
+   const uint retcode = g_cf_trade.ResultRetcode();
+   if(!sent || (retcode != TRADE_RETCODE_DONE &&
+                retcode != TRADE_RETCODE_DONE_PARTIAL))
    {
       Print("CRT TP1 — partial close failed ", symbol, " ret=",
-            g_cf_trade.ResultRetcode(), " ", g_cf_trade.ResultRetcodeDescription());
+            retcode, " ", g_cf_trade.ResultRetcodeDescription());
       return(0.0);
    }
-   return(half);
+   double remaining = 0.0;
+   if(PositionSelectByTicket(ticket))
+      remaining = PositionGetDouble(POSITION_VOLUME);
+   const double closed = volume - remaining;
+   if(closed <= 1.0e-8)
+   {
+      Print("CRT TP1 — partial close returned success without reducing volume ",
+            symbol, " ticket=", IntegerToString((long)ticket));
+      return(0.0);
+   }
+   return(closed);
 }
 
 #include "CRT_Setup.mqh"
 
 class CCRTEntry
 {
+   CCRT_OtePendingGuard m_pendingGuard;
 private:
    SCRTEntrySlot   m_slot[CRT_ENTRY_MAX];
    int             m_count;
-   datetime        m_biasBar[8]; // H3+ only
+   datetime        m_biasBar[10]; // H3+ plus H1/H2 OTE scans
    datetime        m_lastCheck;
+   datetime        m_lastOteGatePoll;
    bool            m_chartVisualsOn; // edge-trigger residue clear (no per-tick blink)
    string          m_cisdPaintSig;   // only rebuild CISD marks when best slot changes
    CCRTSetup       m_setup;
 
    ENUM_TIMEFRAMES BiasTfAt(const int index) const
    {
-      // H3 and higher only — no H2 / H1 CRT.
+      // H3+ CRT plus H1/H2 OTE-only scans.
       switch(index)
       {
          case 0: return(PERIOD_MN1);
@@ -382,11 +435,23 @@ private:
          case 5: return(PERIOD_H6);
          case 6: return(PERIOD_H4);
          case 7: return(PERIOD_H3);
+         case 8: return(PERIOD_H2);
+         case 9: return(PERIOD_H1);
       }
       return(PERIOD_CURRENT);
    }
 
-   // CISD confirm TF floor: never below M15.
+   bool EntryBiasTfAllowed(const ENUM_TIMEFRAMES tf) const
+   {
+      return(tf == PERIOD_H1 || tf == PERIOD_H2 || CRT_BiasTfAllowed(tf));
+   }
+
+   bool OteSessionRequired(const ENUM_TIMEFRAMES tf) const
+   {
+      return(tf == PERIOD_H1 || tf == PERIOD_H2);
+   }
+
+   // Existing setups keep an M15 floor; H1/H2 OTE scans use M5.
    ENUM_TIMEFRAMES CisdFloorM15(const ENUM_TIMEFRAMES tf) const
    {
       if(tf == PERIOD_CURRENT)
@@ -396,42 +461,50 @@ private:
       return(tf);
    }
 
-   // Compat name — same as CisdFloorM15.
-   ENUM_TIMEFRAMES CisdFloorM5(const ENUM_TIMEFRAMES tf) const
+   ENUM_TIMEFRAMES CisdFloorForBiasTf(const ENUM_TIMEFRAMES tf,
+                                      const ENUM_TIMEFRAMES biasTf) const
    {
+      if(biasTf == PERIOD_H1 || biasTf == PERIOD_H2)
+      {
+         if(tf == PERIOD_CURRENT || PeriodSeconds(tf) < PeriodSeconds(PERIOD_M5))
+            return(PERIOD_M5);
+         return(tf);
+      }
       return(CisdFloorM15(tf));
    }
 
-   bool CisdTfAllowed(const ENUM_TIMEFRAMES tf) const
+   bool CisdTfAllowed(const ENUM_TIMEFRAMES tf,
+                      const ENUM_TIMEFRAMES biasTf) const
    {
       return(tf != PERIOD_CURRENT &&
-             PeriodSeconds(tf) >= PeriodSeconds(PERIOD_M15));
+             PeriodSeconds(tf) >=
+                PeriodSeconds((biasTf == PERIOD_H1 || biasTf == PERIOD_H2)
+                              ? PERIOD_M5 : PERIOD_M15));
    }
 
-   // Dual-leg RR comment helpers (journal only — does not change trade logic).
-   string Tp1DualComment(const SCRTEntrySlot &s) const
+   string Tp1OteComment(const SCRTEntrySlot &s) const
    {
-      const double entry = (s.fillPrice > 0.0) ? s.fillPrice : s.entry;
+      const double entry = EntryPriceForJournal(s);
       const double mid = MidRange(s);
-      return(CRT_XmlDualTp1Comment(entry, s.sl, s.slB, mid));
+      return(CRT_XmlOteTp1Comment(entry, s.oteSl, mid));
    }
 
-   string FullTpDualComment(const SCRTEntrySlot &s, const bool hadTp1) const
+   string FullTpOteComment(const SCRTEntrySlot &s, const bool hadTp1) const
    {
-      const double entry = (s.fillPrice > 0.0) ? s.fillPrice : s.entry;
-      return(CRT_XmlDualFullTpComment(entry, s.sl, s.slB, TpFull(s), hadTp1));
+      const double entry = EntryPriceForJournal(s);
+      return(CRT_XmlOteFullTpComment(entry, s.oteSl, TpFull(s), hadTp1));
    }
 
    // Outcome when runner dies at BE after TP1 (not SL).
-   string BeDualOutcome(const SCRTEntrySlot &s) const
+   string BeOteOutcome(const SCRTEntrySlot &s) const
    {
-      const double entry = (s.fillPrice > 0.0) ? s.fillPrice : s.entry;
-      return(CRT_XmlDualBeOutcome(entry, s.sl, s.slB, MidRange(s)));
+      const double entry = EntryPriceForJournal(s);
+      return(CRT_XmlOteBeOutcome(entry, s.oteSl, MidRange(s)));
    }
 
    ENUM_TIMEFRAMES CisdTf(const ENUM_TIMEFRAMES biasTf) const
    {
-      // Primary CISD TF — all ≥ M15. D1→H4; H3/H4/H6→15m.
+      // H1/H2 use M5; all other OTE scans retain the M15 floor.
       ENUM_TIMEFRAMES tf = PERIOD_CURRENT;
       if(biasTf == PERIOD_MN1) tf = PERIOD_H4;
       else if(biasTf == PERIOD_W1)  tf = PERIOD_H1;
@@ -441,13 +514,13 @@ private:
       else if(biasTf == PERIOD_H6)  tf = PERIOD_M15;
       else if(biasTf == PERIOD_H4)  tf = PERIOD_M15;
       else if(biasTf == PERIOD_H3)  tf = PERIOD_M15;
-      else if(biasTf == PERIOD_H2)  tf = PERIOD_M15;
-      else if(biasTf == PERIOD_H1)  tf = PERIOD_M15;
-      return(CisdFloorM15(tf));
+      else if(biasTf == PERIOD_H2)  tf = PERIOD_M5;
+      else if(biasTf == PERIOD_H1)  tf = PERIOD_M5;
+      return(CisdFloorForBiasTf(tf, biasTf));
    }
 
-   // Primary + fallback (≥ M15). Primary first; fallback only if none.
-   // H3/H4/H6: no fallback. D1: H4 primary, H1 fallback.
+   // Primary + fallback. H1/H2 use M5 only; no fallback.
+   // D1: H4 primary, H1 fallback.
    int CisdTfList(const ENUM_TIMEFRAMES biasTf, ENUM_TIMEFRAMES &out[]) const
    {
       ArrayResize(out, 0);
@@ -462,11 +535,9 @@ private:
       else if(biasTf == PERIOD_H12) secondary = PERIOD_M30;
       else if(biasTf == PERIOD_H8)  secondary = PERIOD_M30;
       // H6 / H4 / H3 — no fallback
-      else if(biasTf == PERIOD_H2)  secondary = PERIOD_M30;
-      else if(biasTf == PERIOD_H1)  secondary = PERIOD_M30;
 
       if(secondary != PERIOD_CURRENT)
-         secondary = CisdFloorM15(secondary);
+         secondary = CisdFloorForBiasTf(secondary, biasTf);
 
       ArrayResize(out, 1);
       out[0] = primary;
@@ -524,7 +595,7 @@ private:
       return(0.0);
    }
 
-   bool Model1LegOk(const SCRTEntrySlot &s, const double slPx, const double tp) const
+   bool OteLegOk(const SCRTEntrySlot &s, const double slPx, const double tp) const
    {
       if(s.entry <= 0.0 || slPx <= 0.0 || tp <= 0.0)
          return(false);
@@ -533,39 +604,6 @@ private:
       if(s.bias == CRT_BEARISH)
          return(slPx > s.entry && tp < s.entry);
       return(false);
-   }
-
-   // Setup-level SL is the wider stop (1B). 1A can stop out while 1B still valid.
-   double Model1WiderSl(const SCRTEntrySlot &s) const
-   {
-      if(s.sl > 0.0 && s.slB > 0.0)
-      {
-         if(s.bias == CRT_BULLISH)
-            return(MathMin(s.sl, s.slB));
-         if(s.bias == CRT_BEARISH)
-            return(MathMax(s.sl, s.slB));
-      }
-      if(s.slB > 0.0)
-         return(s.slB);
-      return(s.sl);
-   }
-
-   // Tighter stop = Model 1A (hit first). Buy: higher SL; sell: lower SL.
-   double Model1TighterSl(const SCRTEntrySlot &s) const
-   {
-      if(s.sl > 0.0 && s.slB > 0.0)
-      {
-         if(s.bias == CRT_BULLISH)
-            return(MathMax(s.sl, s.slB));
-         if(s.bias == CRT_BEARISH)
-            return(MathMin(s.sl, s.slB));
-      }
-      return(s.sl);
-   }
-
-   bool Model1BothOk(const SCRTEntrySlot &s, const double tp) const
-   {
-      return(Model1LegOk(s, s.sl, tp) && Model1LegOk(s, s.slB, tp));
    }
 
    // Prefer TP1 (mid). If break is already past mid, use TP2 (full CRT).
@@ -601,14 +639,121 @@ private:
       return(MathAbs(target - entry) / risk);
    }
 
-   bool CommentIsM1A(const string comment) const
+   bool CommentIsOTE(const string comment) const
    {
-      return(StringFind(comment, "M1A") >= 0);
+      return(StringFind(comment, "OTE") >= 0 || StringFind(comment, "M1B") >= 0);
    }
 
-   bool CommentIsM1B(const string comment) const
+   bool CurrentTurtleSide(const string symbol, int &side) const
    {
-      return(StringFind(comment, "M1B") >= 0);
+      side = 0;
+      int biasDir = 0, retDir = 0;
+      CCRTTurtleBias panel;
+      if(!panel.Dirs(symbol, (ENUM_TIMEFRAMES)InpTurtleBiasTf,
+                     biasDir, retDir))
+         return(false);
+      side = (biasDir != 0 ? biasDir : retDir);
+      return(true);
+   }
+
+   bool HasOtePosition(const string symbol) const
+   {
+      for(int i = PositionsTotal() - 1; i >= 0; i--)
+      {
+         const ulong ticket = PositionGetTicket(i);
+         if(ticket == 0 || !PositionSelectByTicket(ticket))
+            continue;
+         if(PositionGetString(POSITION_SYMBOL) == symbol &&
+            (ulong)PositionGetInteger(POSITION_MAGIC) == CRT_TRADE_MAGIC &&
+            CommentIsOTE(PositionGetString(POSITION_COMMENT)))
+            return(true);
+      }
+      return(false);
+   }
+
+   bool HasAnyEntry(const SCRTEntrySlot &s) const
+   {
+      return(s.taken || s.ote2Taken);
+   }
+
+   void RecoverOpenOtePositions(SCRTEntrySlot &s)
+   {
+      for(int i = PositionsTotal() - 1; i >= 0; i--)
+      {
+         const ulong ticket = PositionGetTicket(i);
+         if(ticket == 0 || !PositionSelectByTicket(ticket) ||
+            PositionGetString(POSITION_SYMBOL) != s.symbol ||
+            (ulong)PositionGetInteger(POSITION_MAGIC) != CRT_TRADE_MAGIC)
+            continue;
+         const string comment = PositionGetString(POSITION_COMMENT);
+         if(!CRT_OteGateSameSetup(comment, s.biasTf, s.confirmTime))
+            continue;
+         const double open = PositionGetDouble(POSITION_PRICE_OPEN);
+         const datetime opened = (datetime)PositionGetInteger(POSITION_TIME);
+         const bool ote2 = StringFind(comment, "CRT OTE2|") == 0;
+         const bool newlyRecovered = ote2 ? !s.ote2Taken : !s.taken;
+         if((ote2 ? !s.ote2Taken : !s.taken) &&
+            !CRT_OteMidRrQualified(s.bias == CRT_BULLISH, open,
+                                   CRT_NormPx(s.symbol, s.oteSl), MidRange(s)))
+            PrintFormat("CRT OTE: %s actual fill does not verify at least 2R with the original stop.", s.symbol);
+         if(ote2)
+         {
+            s.ote2Taken = true;
+            s.ote2FillPrice = open;
+            s.ote2Time = opened;
+            CRT_OteRecordActualFill(s.bias == CRT_BULLISH, open,
+                                    CRT_NormPx(s.symbol, s.oteSl), MidRange(s),
+                                    s.ote2RiskChecked, s.ote2RiskQualified,
+                                    s.ote2ReferencePrice);
+         }
+         else
+         {
+            s.taken = true;
+            s.fillPrice = open;
+            s.retestTime = opened;
+            s.ote2Taken = true;
+         }
+         if(newlyRecovered)
+            CRT_XmlSetEntry(PairName(s.symbol), TfSpoken(s.biasTf), s.confirmTime,
+                            opened, open, s.oteSl);
+         if(GlobalVariableCheck("CF_RUN_" + IntegerToString((long)ticket)))
+         {
+            s.midTrail = true;
+            if(s.tp1Time <= 0)
+               s.tp1Time = TimeCurrent();
+         }
+      }
+   }
+
+   bool Tp1TicketBanked(const SCRTEntrySlot &s, const ulong ticket) const
+   {
+      if(ticket == 0)
+         return(false);
+      return(ticket == s.tp1BankedTicket1 || ticket == s.tp1BankedTicket2 ||
+             GlobalVariableCheck(CRT_Tp1TicketBankKey(ticket)));
+   }
+
+   void MarkTp1TicketBanked(SCRTEntrySlot &s, const ulong ticket)
+   {
+      if(s.tp1BankedTicket1 == 0)
+         s.tp1BankedTicket1 = ticket;
+      else if(s.tp1BankedTicket2 == 0 && s.tp1BankedTicket1 != ticket)
+         s.tp1BankedTicket2 = ticket;
+
+      const string key = CRT_Tp1TicketBankKey(ticket);
+      ResetLastError();
+      if(GlobalVariableSet(key, (double)TimeCurrent()) <= 0)
+         PrintFormat("CRT TP1 — could not persist banked ticket #%I64u: error=%d",
+                     ticket, GetLastError());
+   }
+
+   double EntryPriceForJournal(const SCRTEntrySlot &s) const
+   {
+      if(s.fillPrice > 0.0)
+         return(s.fillPrice);
+      if(s.ote2FillPrice > 0.0)
+         return(s.ote2FillPrice);
+      return(s.entry);
    }
 
    // First LTF bar AFTER sweeper close that tags the break. 0 = not yet.
@@ -665,8 +810,6 @@ private:
          return;
       s.retestTime = t;
       ApplyStop(s);
-      CRT_XmlSetEntry(PairName(s.symbol), TfSpoken(s.biasTf), s.confirmTime,
-                      t, s.entry, s.sl);
    }
 
    string PairName(const string symbol) const
@@ -717,22 +860,21 @@ private:
          return;
       }
       ApplyStop(s);
-      // TP1 mid + TP2 full. SL-A (1A) + SL-B (1B). After TP1, both rays → BE.
+      // TP1 mid + TP2 full, with the OTE stop.
       const double tp1 = MidRange(s);
       const double tp2 = TpFull(s);
-      double slDraw = s.sl;
-      double slDrawB = s.slB;
+      double slDraw = s.oteSl;
+      const double slDrawB = 0.0;
       if(s.tp1Done)
       {
-         const double be = (s.fillPrice > 0.0) ? s.fillPrice : s.entry;
+         const double be = s.midBeDone ? FirstBreakEvenLevel(s) :
+                           EntryPriceForJournal(s);
          if(be > 0.0)
-         {
             slDraw = be;
-            slDrawB = be;
-         }
       }
       CRT_CisdMarkUpdate(s.symbol, s.biasTf, s.cisdTf, s.cisdTime, s.bias,
-                         s.cisdHigh, s.cisdLow, tp1, tp2, slDraw, slDrawB, true);
+                         s.cisdHigh, s.cisdLow, tp1, tp2, slDraw, slDrawB,
+                         s.entry, s.ote2ReferencePrice, true);
    }
 
    // Highest bias TF on this chart wins (D1 bearish over H1 bullish CISD).
@@ -826,20 +968,30 @@ private:
       s.cisdClosed = false;
       s.ready = false;
       s.entry = 0.0;
-      s.sl = 0.0;
-      s.slB = 0.0;
+      s.oteSl = 0.0;
       s.passTime = 0;
       s.retestTime = 0;
       s.played = false;
       s.tagged = false;
       s.taken = false;
+      s.ote2Taken = false;
+      s.oteLimitAttempted = false;
+      s.ote2LimitAttempted = false;
+      s.ote2FillPrice = 0.0;
+      s.ote2ReferencePrice = 0.0;
+      s.ote2RiskChecked = false;
+      s.ote2RiskQualified = false;
+      s.readySignalPrice = 0.0;
+      s.ote2Time = 0;
+      s.ote2OrderTry = 0;
+      s.ote2LateLogged = false;
       s.fillPrice = 0.0;
       s.tp1Done = false;
+      s.tp1BankedTicket1 = 0;
+      s.tp1BankedTicket2 = 0;
       s.tp1Time = 0;
-      s.earlyBe = false;
+      s.midBeDone = false;
       s.midTrail = false;
-      s.m1aSlHit = false;
-      s.m1bLockDone = false;
       s.orderTry = 0;
       s.logged = false;
       s.sheetSent = false;
@@ -934,12 +1086,6 @@ private:
       // CISD confirmed — keep slot until TrackXml writes TP1 / Full TP / SL.
       if(OutcomeLocked(m_slot[index]))
          return;
-      JournalMiss(m_slot[index]);
-      // Defer only while a miss push was never attempted. sheetSent means we tried;
-      // do not leave a ghost slot forever if the sheet push failed.
-      if(!m_slot[index].missedSent && !m_slot[index].sheetSent &&
-         m_slot[index].ready && !m_slot[index].played && !m_slot[index].tagged)
-         return;
       XmlInvalidIfOpen(m_slot[index], "setup removed before CISD confirm");
       ClearCisdMark(m_slot[index]);
       const int last = m_count - 1;
@@ -950,13 +1096,84 @@ private:
          CRT_ClearInvalidBiasResidues();
    }
 
+   void DropFilteredAt(const int index)
+   {
+      if(index < 0 || index >= m_count)
+         return;
+      if(HasAnyEntry(m_slot[index]) && HasOtePosition(m_slot[index].symbol))
+      {
+         m_slot[index].seen = true;
+         return;
+      }
+      if(!m_slot[index].xmlDone && m_slot[index].confirmTime > 0)
+         CRT_XmlMarkRuleClose(PairName(m_slot[index].symbol),
+                              TfSpoken(m_slot[index].biasTf),
+                              m_slot[index].confirmTime);
+      ClearCisdMark(m_slot[index]);
+      const int last = m_count - 1;
+      if(index != last)
+         m_slot[index] = m_slot[last];
+      m_count = last;
+      if(!ChartHasLiveVisualSlot())
+         CRT_ClearInvalidBiasResidues();
+   }
+
+   void PruneUnseenAt(const int index)
+   {
+      if(index < 0 || index >= m_count)
+         return;
+      if(OteSessionRequired(m_slot[index].biasTf) &&
+         (m_slot[index].confirmTime <= 0 ||
+          !CRT_IsOteSweeperInSessionUtc(
+             CRT_BrokerToUtc(m_slot[index].confirmTime))))
+      {
+         DropFilteredAt(index);
+         return;
+      }
+      int allowedSide = 0;
+      if(!CurrentTurtleSide(m_slot[index].symbol, allowedSide))
+      {
+         m_slot[index].seen = true;
+         return;
+      }
+      if(allowedSide == 0 || allowedSide != (int)m_slot[index].bias)
+      {
+         DropFilteredAt(index);
+         return;
+      }
+      RemoveAt(index);
+   }
+
    void Upsert(const string symbol, const ENUM_TIMEFRAMES biasTf, const SCRTResult &r)
    {
+      const int existing = Find(symbol, biasTf);
+      const datetime sweepTime = (r.sweepTime > 0 ? r.sweepTime :
+                                  r.confirmationTime);
+      if(OteSessionRequired(biasTf) &&
+         (sweepTime <= 0 ||
+          !CRT_IsOteSweeperInSessionUtc(CRT_BrokerToUtc(sweepTime))))
+      {
+         DropFilteredAt(existing);
+         return;
+      }
+      int allowedSide = 0;
+      if(!CurrentTurtleSide(symbol, allowedSide))
+      {
+         if(existing >= 0)
+            m_slot[existing].seen = true;
+         return;
+      }
+      if(allowedSide == 0 || allowedSide != (int)r.bias)
+      {
+         DropFilteredAt(existing);
+         return;
+      }
+
       const ENUM_TIMEFRAMES cisd = CisdTf(biasTf);
       if(cisd == PERIOD_CURRENT)
          return;
 
-      int idx = Find(symbol, biasTf);
+      int idx = existing;
       // Confirmed CISD trade stays until TP1 / Full TP / SL — ignore newer CRT.
       if(idx >= 0 && OutcomeLocked(m_slot[idx]))
       {
@@ -984,16 +1201,26 @@ private:
          m_slot[idx].played = false;
          m_slot[idx].tagged = false;
          m_slot[idx].taken = false;
+         m_slot[idx].ote2Taken = false;
+         m_slot[idx].oteLimitAttempted = false;
+         m_slot[idx].ote2LimitAttempted = false;
+         m_slot[idx].ote2FillPrice = 0.0;
+         m_slot[idx].ote2ReferencePrice = 0.0;
+         m_slot[idx].ote2RiskChecked = false;
+         m_slot[idx].ote2RiskQualified = false;
+         m_slot[idx].readySignalPrice = 0.0;
+         m_slot[idx].ote2Time = 0;
+         m_slot[idx].ote2OrderTry = 0;
+         m_slot[idx].ote2LateLogged = false;
          m_slot[idx].fillPrice = 0.0;
          m_slot[idx].tp1Done = false;
+         m_slot[idx].tp1BankedTicket1 = 0;
+         m_slot[idx].tp1BankedTicket2 = 0;
          m_slot[idx].tp1Time = 0;
-         m_slot[idx].earlyBe = false;
+         m_slot[idx].midBeDone = false;
          m_slot[idx].midTrail = false;
-         m_slot[idx].m1aSlHit = false;
-         m_slot[idx].m1bLockDone = false;
          m_slot[idx].orderTry = 0;
-         m_slot[idx].sl = 0.0;
-         m_slot[idx].slB = 0.0;
+         m_slot[idx].oteSl = 0.0;
          m_slot[idx].logged = false;
          m_slot[idx].sheetSent = false;
          m_slot[idx].missedSent = false;
@@ -1014,6 +1241,15 @@ private:
 
       const datetime prevConf = m_slot[idx].confirmTime;
       const ENUM_CRT_BIAS prevBias = m_slot[idx].bias;
+      const bool previousCisdLocked =
+         (m_slot[idx].cisdTime > 0 || m_slot[idx].ready);
+      if(previousCisdLocked && prevConf == r.confirmationTime &&
+         prevBias != r.bias)
+      {
+         // A refreshed CRT result must not reverse a confirmed CISD setup.
+         m_slot[idx].seen = true;
+         return;
+      }
       if(prevConf != r.confirmationTime || prevBias != r.bias)
       {
          if(prevConf > 0)
@@ -1036,39 +1272,18 @@ private:
                                               r.crtHigh, r.crtLow);
          m_slot[idx].touchTop = r.crtHigh;
          m_slot[idx].touchBot = r.crtLow;
+         if(r.bias == CRT_BULLISH || r.bias == CRT_BEARISH)
+            m_slot[idx].bias = r.bias;
       }
-      m_slot[idx].bias = r.bias;
       m_slot[idx].confirmTime = r.confirmationTime;
       if(r.keyName != "")
          m_slot[idx].keyName = r.keyName;
       SetStop(m_slot[idx], r);
       m_slot[idx].seen = true;
 
-      const string side = (m_slot[idx].bias == CRT_BULLISH) ? "Buy" : "Sell";
-      string structure = "Waiting";
-      string trend = "Waiting";
-      {
-         CCRTTurtleBias panel;
-         panel.Words(m_slot[idx].symbol, (ENUM_TIMEFRAMES)InpTurtleBiasTf, structure, trend);
-      }
-      CRT_XmlBiasOpen(PairName(m_slot[idx].symbol),
-                      TfSpoken(m_slot[idx].biasTf),
-                      side,
-                      m_slot[idx].confirmTime,
-                      m_slot[idx].crtHigh,
-                      m_slot[idx].crtLow,
-                      r.confirmationOpen,
-                      r.confirmationClose,
-                      structure,
-                      trend,
-                      m_slot[idx].keyName);
-
-      // New confirm on this TF’s just-closed candle → push now (H3/H4/H12…).
-      if(prevConf != r.confirmationTime || prevBias != r.bias)
-         CRT_BiasNotifyLive(m_slot[idx].symbol, m_slot[idx].biasTf, r);
    }
 
-   // Refresh Model 1A/1B entry+SL once CISD OHLC is known.
+   // Refresh OTE entry and sweeper stop once CISD OHLC is known.
    void SetStop(SCRTEntrySlot &s, const SCRTResult &r)
    {
       // Do not overwrite frozen CRT levels after CISD is locked.
@@ -1078,22 +1293,19 @@ private:
          s.crtHigh = r.crtHigh;
          s.crtLow  = r.crtLow;
       }
-      if(r.bias == CRT_BULLISH || r.bias == CRT_BEARISH)
+      if(s.cisdTime == 0 && !s.ready &&
+         (r.bias == CRT_BULLISH || r.bias == CRT_BEARISH))
          s.bias = r.bias;
       ApplyStop(s);
    }
 
-   // Model 1A + 1B: shared entry from CISD wick/body; SL-A on CISD, SL-B on sweeper.
+   // Keep the CISD wick/body entry; OTE uses the sweeper extreme as its stop.
    // Buy wick = lower wick (through CRT low). Sell wick = upper wick (through CRT high).
-   // Wick > body → entry at body (buy: body top / sell: body bottom), SL1A at CISD extreme.
-   // Body >= wick → entry at CISD extreme, SL1A at body end (buy lower / sell upper).
-   //   buy lower body = open if bullish CISD, close if bearish CISD.
-   //   sell upper body = open if bearish CISD, close if bullish CISD.
-   // Model 1B: same entry; SL = sweeper low (buy) / sweeper high (sell).
+   // Wick > body → entry at body (buy: body top / sell: body bottom).
+   // Body >= wick → entry at CISD extreme.
    void ApplyStop(SCRTEntrySlot &s)
    {
-      s.sl = 0.0;
-      s.slB = 0.0;
+      s.oteSl = 0.0;
       if(s.bias != CRT_BULLISH && s.bias != CRT_BEARISH)
          return;
       if(s.cisdHigh <= 0.0 || s.cisdLow <= 0.0 || s.cisdHigh < s.cisdLow)
@@ -1126,17 +1338,13 @@ private:
          const double wick = bodyBot - s.cisdLow; // lower wick through CRT
          if(wick > body)
          {
-            // Wick > body → entry at body, SL at CISD low.
             s.entry = bodyTop;
-            s.sl = s.cisdLow;
          }
          else
          {
-            // Body >= wick → entry at CISD high, SL at lower end of body.
             s.entry = s.cisdHigh;
-            s.sl = bodyBot; // bullish CISD → open; bearish → close
          }
-         s.slB = s.sweeperLow; // Model 1B
+         s.oteSl = s.sweeperLow;
       }
       else
       {
@@ -1144,14 +1352,12 @@ private:
          if(wick > body)
          {
             s.entry = bodyBot;
-            s.sl = s.cisdHigh;
          }
          else
          {
             s.entry = s.cisdLow;
-            s.sl = bodyTop; // bearish CISD → open; bullish → close
          }
-         s.slB = s.sweeperHigh;
+         s.oteSl = s.sweeperHigh;
       }
    }
 
@@ -1204,10 +1410,7 @@ private:
 
    datetime SweeperCloseTime(const SCRTEntrySlot &s) const
    {
-      const int biasSec = PeriodSeconds(s.biasTf);
-      if(biasSec <= 0 || s.confirmTime <= 0)
-         return(s.confirmTime);
-      return(s.confirmTime + (datetime)biasSec);
+      return(CRT_OteSweeperExpectedClose(s.confirmTime, s.biasTf));
    }
 
    bool SweeperBarClosed(const SCRTEntrySlot &s) const
@@ -1220,6 +1423,18 @@ private:
       // HTF sweeper candle must be a closed bar.
       const int sh = iBarShift(s.symbol, s.biasTf, s.confirmTime, true);
       return(sh >= 1);
+   }
+
+   bool FreshSweeper(const SCRTEntrySlot &s) const
+   {
+      MqlTick tick;
+      if((!(bool)MQLInfoInteger(MQL_TESTER) &&
+          !(bool)TerminalInfoInteger(TERMINAL_CONNECTED)) ||
+         !SymbolInfoTick(s.symbol, tick))
+         return(false);
+      return(CRT_OteFreshSweeper(s.confirmTime, SweeperCloseTime(s), g_crtLiveAt,
+                                 TimeCurrent(), tick.time,
+                                 iTime(s.symbol, s.biasTf, 1)));
    }
 
    // Earliest closed LTF bar in [winStart, winEnd) with wick beyond CRT.
@@ -1302,15 +1517,12 @@ private:
       return(false);
    }
 
-   // After HTF sweeper closes: lock CISD+confirm from LTF inside that sweeper.
-   // Entry/retest happen only after this (Take / LatchRetest).
+   // Lock CISD+confirm inside the sweeper; entries wait for its close.
    void ResolveInsideSweeper(SCRTEntrySlot &s)
    {
       if(s.ready)
          return;
       if(s.confirmTime <= 0 || s.crtHigh <= 0.0 || s.crtLow <= 0.0 || s.crtHigh <= s.crtLow)
-         return;
-      if(!SweeperBarClosed(s))
          return;
 
       const datetime winStart = SweeperOpen(s);
@@ -1319,7 +1531,7 @@ private:
          return;
 
       // --- CISD not locked yet: first touch on primary LTF, else next TF ---
-      // Primary first; secondary only if primary had none. Never < M15.
+      // H1/H2 use M5; other setup TFs retain the M15 floor.
       if(s.cisdTime == 0)
       {
          ENUM_TIMEFRAMES tfs[];
@@ -1333,8 +1545,8 @@ private:
 
          for(int i = 0; i < nTf; i++)
          {
-            if(!CisdTfAllowed(tfs[i]))
-               continue; // hard ban < M15
+            if(!CisdTfAllowed(tfs[i], s.biasTf))
+               continue;
             if(!CRT_SymbolReady(s.symbol, tfs[i]))
             {
                datetime tmp[];
@@ -1355,8 +1567,8 @@ private:
          if(bestT <= 0 || bestTf == PERIOD_CURRENT || bestShift < 0)
             return;
 
-         bestTf = CisdFloorM15(bestTf);
-         if(!CisdTfAllowed(bestTf))
+         bestTf = CisdFloorForBiasTf(bestTf, s.biasTf);
+         if(!CisdTfAllowed(bestTf, s.biasTf))
             return;
          s.cisdTf = bestTf;
          s.cisdTime = bestT;
@@ -1402,15 +1614,12 @@ private:
       if(!FindConfirmInWindow(s, winEnd, passT, passSh))
          return;
 
-      ApplyStop(s); // Model 1A/1B entry + dual SL from CISD + sweeper
-      // Always both legs — do not arm ready unless 1A and 1B geometry are valid.
+      ApplyStop(s);
       const double tpCheck = TpFull(s);
-      if(!Model1BothOk(s, tpCheck))
+      if(!OteLegOk(s, s.oteSl, tpCheck))
       {
-         Print("CRT Model1 skip — ", PairName(s.symbol), " ", TfSpoken(s.biasTf),
-               " need valid 1A+1B (entry=", DoubleToString(s.entry, _Digits),
-               " SL1A=", DoubleToString(s.sl, _Digits),
-               " SL1B=", DoubleToString(s.slB, _Digits), ")");
+         Print("CRT OTE skip — ", PairName(s.symbol), " ", TfSpoken(s.biasTf),
+               " invalid entry/stop/TP geometry");
          return;
       }
       s.ready = true;
@@ -1545,7 +1754,7 @@ private:
       if(!s.ready)
          return;
 
-      ApplyStop(s); // Model 1A/1B entry + dual SL
+      ApplyStop(s);
 
       const int digits = (int)SymbolInfoInteger(s.symbol, SYMBOL_DIGITS);
       const string side = (s.bias == CRT_BULLISH) ? "Buy" : "Sell";
@@ -1555,16 +1764,13 @@ private:
       const bool qualifies = m_setup.Qualifies(s, tp);
       const string id = IntegerToString((long)s.confirmTime);
 
-      // CISD alert on confirm; entry waits for retest of Model 1 level.
+      // CISD alert on confirm; entry waits for the OTE retest.
       if(!s.logged)
       {
          s.logged = true;
-         // "Model1" = Model 1A/1B entry — NOT the 1-minute timeframe.
-         string prices = "Model1 Entry:" + DoubleToString(s.entry, digits);
-         if(s.sl > 0.0)
-            prices += ", SL1A:" + DoubleToString(s.sl, digits);
-         if(s.slB > 0.0)
-            prices += ", SL1B:" + DoubleToString(s.slB, digits);
+         string prices = "OTE Entry:" + DoubleToString(s.entry, digits);
+         if(s.oteSl > 0.0)
+            prices += ", OTE SL:" + DoubleToString(s.oteSl, digits);
          if(tp1 > 0.0)
             prices += ", TP1:" + DoubleToString(tp1, digits);
          if(tp2 > 0.0 && MathAbs(tp2 - tp1) > SymbolInfoDouble(s.symbol, SYMBOL_POINT))
@@ -1604,12 +1810,12 @@ private:
          return;
       s.tagged = true;
       // Take ON → fill alert only; no setup sheet row.
-      if(InpTakeTrades)
+      if(CRT_TakeTradesEnabled())
       {
          s.sheetSent = true;
          return;
       }
-      if(!CRT_SpreadGood(s.symbol, s.entry, s.sl))
+      if(!CRT_SpreadGood(s.symbol, s.entry, s.oteSl))
          return;
 
       const datetime now = TimeCurrent();
@@ -1624,10 +1830,8 @@ private:
          panel.Words(s.symbol, (ENUM_TIMEFRAMES)InpTurtleBiasTf, structure, trend);
       }
       string slTxt = "";
-      if(s.sl > 0.0)
-         slTxt = "1A:" + DoubleToString(s.sl, digits);
-      if(s.slB > 0.0)
-         slTxt += (slTxt != "" ? " " : "") + "1B:" + DoubleToString(s.slB, digits);
+      if(s.oteSl > 0.0)
+         slTxt = "OTE:" + DoubleToString(s.oteSl, digits);
       s.sheetSent = CRT_SheetPush(PairName(s.symbol),
                                   side,
                                   structure,
@@ -1640,16 +1844,210 @@ private:
                                   id);
    }
 
-   bool SendModel1Leg(SCRTEntrySlot &s, const bool isBuy, const double price,
-                      const double slRaw, const double tpPx, const double minDist,
-                      const double riskMoneyWanted, const string comment,
-                      double &lotsOut, double &riskOut)
+   void LogQualifiedReady(SCRTEntrySlot &s)
+   {
+      if(s.logged || s.readySignalPrice <= 0.0)
+         return;
+      s.logged = true;
+      const string side = (s.bias == CRT_BULLISH ? "Buy" : "Sell");
+      const int digits = (int)SymbolInfoInteger(s.symbol, SYMBOL_DIGITS);
+      const string msg = StringFormat("%s %s. Entry: %s SL: %s, mid50 = %s, TP = %s",
+                                      PairName(s.symbol), side,
+                                      DoubleToString(s.readySignalPrice, digits),
+                                      DoubleToString(s.oteSl, digits),
+                                      DoubleToString(MidRange(s), digits),
+                                      DoubleToString(TpFull(s), digits));
+      CRT_TradeReadyNotify(msg, s.symbol, s.biasTf, s.confirmTime);
+      if(!CRT_XmlCanWrite())
+      {
+         PrintFormat("CRT ready journal skipped: %s %s journal disabled or this chart is not the active writer.",
+                     s.symbol, TfSpoken(s.biasTf));
+         return;
+      }
+      string structure = "Waiting", trend = "Waiting";
+      CCRTTurtleBias panel;
+      panel.Words(s.symbol, (ENUM_TIMEFRAMES)InpTurtleBiasTf, structure, trend);
+      const int shift = iBarShift(s.symbol, s.biasTf, s.confirmTime, true);
+      if(shift < 1)
+      {
+         PrintFormat("CRT ready journal skipped: %s sweeper history unavailable.", s.symbol);
+         return;
+      }
+      const string pair = PairName(s.symbol), tf = TfSpoken(s.biasTf);
+      CRT_XmlBiasOpen(pair, tf, side, s.confirmTime, s.crtHigh, s.crtLow,
+                      iOpen(s.symbol, s.biasTf, shift), iClose(s.symbol, s.biasTf, shift),
+                      structure, trend, s.keyName, s.symbol);
+      CRT_XmlSetCisd(pair, tf, s.confirmTime, TfSpoken(s.cisdTf), s.cisdTime);
+      CRT_XmlSetCisdConfirm(pair, tf, s.confirmTime, s.passTime);
+   }
+
+   bool HasSetupOte2(const SCRTEntrySlot &s, const bool isBuy) const
+   {
+      return(m_pendingGuard.HasOte2(s.symbol, CRT_TRADE_MAGIC, isBuy,
+                                    s.biasTf, s.confirmTime));
+   }
+
+   bool OteLimitHistoryClear(const SCRTEntrySlot &s, const string leg) const
+   {
+      if(s.confirmTime <= 0 || !HistorySelect(s.confirmTime, TimeCurrent() + 60))
+         return(false);
+      for(int i = 0; i < HistoryOrdersTotal(); i++)
+      {
+         const ulong ticket = HistoryOrderGetTicket(i);
+         long magic = 0, type = 0;
+         string symbol = "", held = "";
+         if(ticket == 0 || !HistoryOrderGetInteger(ticket, ORDER_MAGIC, magic) ||
+            !HistoryOrderGetInteger(ticket, ORDER_TYPE, type) ||
+            !HistoryOrderGetString(ticket, ORDER_SYMBOL, symbol) ||
+            !HistoryOrderGetString(ticket, ORDER_COMMENT, held))
+            return(false);
+         if(CRT_OteLimitHistoryBlocks(magic, symbol, type, held, CRT_TRADE_MAGIC,
+                                      s.symbol, s.biasTf, s.confirmTime, leg))
+            return(false);
+      }
+      return(true);
+   }
+
+   void SendOteLimit(SCRTEntrySlot &s, const bool isBuy, const double limit,
+                     const double sl, const double tp, const double lots,
+                     const string leg, const double token)
+   {
+      long modes = 0, expirations = 0;
+      if(!SymbolInfoInteger(s.symbol, SYMBOL_ORDER_MODE, modes) ||
+         !SymbolInfoInteger(s.symbol, SYMBOL_EXPIRATION_MODE, expirations) ||
+         !CRT_OteLimitCapabilities(modes, expirations) ||
+         !OteLimitHistoryClear(s, leg))
+      {
+         if(leg == "CRT OTE2") s.readySignalPrice = 0.0;
+         CRT_OteGateRelease(token);
+         PrintFormat("CRT OTE limit skipped: %s lacks required order/expiry support or prior attempt is uncertain.", s.symbol);
+         return;
+      }
+      const datetime now = TimeTradeServer();
+      if(now <= 0)
+      {
+         if(leg == "CRT OTE2") s.readySignalPrice = 0.0;
+         CRT_OteGateRelease(token);
+         return;
+      }
+      if(leg == "CRT OTE2")
+         s.ote2LimitAttempted = true;
+      else
+         s.oteLimitAttempted = true;
+
+      MqlTradeRequest request = {};
+      MqlTradeResult result = {};
+      request.action = TRADE_ACTION_PENDING;
+      request.symbol = s.symbol;
+      request.magic = CRT_TRADE_MAGIC;
+      request.volume = lots;
+      request.type = isBuy ? ORDER_TYPE_BUY_LIMIT : ORDER_TYPE_SELL_LIMIT;
+      request.price = limit;
+      request.sl = sl;
+      request.tp = tp;
+      request.type_filling = ORDER_FILLING_RETURN;
+      request.type_time = ORDER_TIME_SPECIFIED;
+      request.expiration = now + 5;
+      request.comment = CRT_OteGateComment(leg, s.biasTf, s.confirmTime);
+      if(leg == "CRT OTE2" && !FreshSweeper(s))
+      {
+         s.readySignalPrice = 0.0;
+         CRT_OteGateRelease(token);
+         return;
+      }
+      const bool sent = OrderSend(request, result);
+      if(leg == "CRT OTE")
+         PrintFormat("CRT OTE1 %s: broker fill can race OTE2 closure and cancellation; no atomic OCO is available.", s.symbol);
+      ulong order = result.order;
+      bool orderScanAmbiguous = false;
+      if(order == 0 && result.deal != 0 && HistoryDealSelect(result.deal))
+         order = (ulong)HistoryDealGetInteger(result.deal, DEAL_ORDER);
+      if(order == 0)
+      {
+         for(int i = OrdersTotal() - 1; i >= 0; i--)
+         {
+            const ulong candidate = OrderGetTicket(i);
+            if(candidate == 0 || !OrderSelect(candidate))
+            {
+               order = 0;
+               orderScanAmbiguous = true;
+               break;
+            }
+            if(OrderGetString(ORDER_SYMBOL) == s.symbol &&
+               OrderGetInteger(ORDER_MAGIC) == CRT_TRADE_MAGIC &&
+               CRT_OteGateCommentMatches(OrderGetString(ORDER_COMMENT), request.comment))
+            {
+               if(order != 0)
+               {
+                  order = 0;
+                  orderScanAmbiguous = true;
+                  break;
+               }
+               order = candidate;
+            }
+         }
+      }
+      if(orderScanAmbiguous)
+      {
+         if(leg == "CRT OTE2") s.readySignalPrice = 0.0;
+         PrintFormat("CRT OTE limit %s: ambiguous order scan; gate remains locked for reconciliation.", s.symbol);
+         m_pendingGuard.Scan(CRT_TRADE_MAGIC, true);
+         return;
+      }
+      if(leg == "CRT OTE2" &&
+         !CRT_OteReadyOrderAccepted(sent, result.retcode, order, result.deal))
+         s.readySignalPrice = 0.0;
+      if((order != 0 || result.deal != 0) &&
+         !CRT_OteGateStoreTickets(token, order, result.deal))
+         PrintFormat("CRT OTE limit %s: could not persist tickets; gate remains fenced until reconciled.", s.symbol);
+      if(CRT_OteLimitDefinitivelyRejected(result.retcode, order, result.deal))
+         CRT_OteGateFinish(token, false, 0, 0);
+      else
+         CRT_OteGateFinish(token, true, order, result.deal);
+      if(leg == "CRT OTE")
+         m_pendingGuard.Scan(CRT_TRADE_MAGIC, true);
+      PrintFormat("CRT OTE limit %s: sent=%d ret=%u order=%I64u expires=%s; 2.5R applies only to requested price, not guaranteed fill.",
+                  s.symbol, (int)sent, result.retcode, order,
+                  TimeToString(request.expiration, TIME_DATE | TIME_SECONDS));
+   }
+
+   bool SendOteTrade(SCRTEntrySlot &s, const bool isBuy, const double price,
+                     const double slRaw, const double tpPx, const double minDist,
+                     const double riskMoneyWanted, const string comment,
+                     double &lotsOut, double &riskOut)
    {
       lotsOut = 0.0;
       riskOut = 0.0;
+      if(comment == "CRT OTE2" && (!FreshSweeper(s) ||
+                                  (s.logged && !CRT_TakeTradesEnabled())))
+         return(false);
       const double slPx = CRT_NormPx(s.symbol, slRaw);
       if(slPx <= 0.0)
          return(false);
+      long executionMode = 0;
+      int deviation = 0;
+      double worstPrice = 0.0;
+      const double point = SymbolInfoDouble(s.symbol, SYMBOL_POINT);
+      const double tick = SymbolInfoDouble(s.symbol, SYMBOL_TRADE_TICK_SIZE);
+      const int digits = (int)SymbolInfoInteger(s.symbol, SYMBOL_DIGITS);
+      if(!MathIsValidNumber(point) || point <= 0.0 ||
+         !SymbolInfoInteger(s.symbol, SYMBOL_TRADE_EXEMODE, executionMode))
+         return(false);
+      const bool limitMode = CRT_OteLimitModeSupported(executionMode);
+      if(limitMode && ((comment == "CRT OTE2" && s.ote2LimitAttempted) ||
+                       (comment == "CRT OTE" && s.oteLimitAttempted)))
+         return(false);
+      const bool priceOk = limitMode
+         ? CRT_OteLimitPrice(executionMode, isBuy, price, slPx, MidRange(s),
+                             tpPx, minDist, tick, digits, worstPrice)
+         : CRT_OtePriceBand(executionMode, isBuy, price, slPx, MidRange(s),
+                            tpPx, minDist, point, tick, digits,
+                            InpSlippagePoints, deviation, worstPrice);
+      if(!priceOk)
+      {
+         PrintFormat("CRT OTE skipped: %s has unsupported execution or no safe bounded price band.", s.symbol);
+         return(false);
+      }
       if(isBuy)
       {
          if(!(slPx < price - minDist && tpPx > price + minDist))
@@ -1664,39 +2062,343 @@ private:
          if(!(price < slPx))
             return(false);
       }
-      if(!Model1LegOk(s, slPx, tpPx))
+      if(!OteLegOk(s, slPx, tpPx))
          return(false);
       if(!CRT_SpreadGood(s.symbol, price, slPx))
          return(false);
 
       double lots = 0.0;
       double riskMoney = 0.0;
-      if(!CRT_CalcLotsRisk(s.symbol, isBuy, price, slPx, riskMoneyWanted, lots, riskMoney))
+      if(!CRT_CalcLotsRisk(s.symbol, isBuy, worstPrice, slPx, riskMoneyWanted, lots, riskMoney))
+      {
+         PrintFormat("CRT OTE skipped: %s risk-based lot calculation failed.", s.symbol);
          return(false);
+      }
 
       double margin = 0.0;
       const ENUM_ORDER_TYPE marginType = isBuy ? ORDER_TYPE_BUY : ORDER_TYPE_SELL;
-      if(!OrderCalcMargin(marginType, s.symbol, lots, price, margin))
+      ResetLastError();
+      if(!OrderCalcMargin(marginType, s.symbol, lots, worstPrice, margin))
+      {
+         PrintFormat("CRT OTE skipped: %s margin calculation failed (error %d).", s.symbol, GetLastError());
          return(false);
+      }
       if(AccountInfoDouble(ACCOUNT_MARGIN_FREE) < margin * 1.05)
+      {
+         PrintFormat("CRT OTE skipped: %s insufficient free margin.", s.symbol);
+         return(false);
+      }
+
+      double gateToken = 0.0;
+      if(!CRT_OteGateAcquire(s.symbol, s.biasTf, s.confirmTime, gateToken))
+         return(false);
+      bool legExists = true;
+      if(!CRT_OteGateLegExists(s.symbol, s.biasTf, s.confirmTime, comment, legExists) ||
+         legExists)
+      {
+         CRT_OteGateRelease(gateToken);
+         return(false);
+      }
+      if(comment == "CRT OTE" && !HasSetupOte2(s, isBuy))
+      {
+         CRT_OteGateRelease(gateToken);
+         PrintFormat("CRT OTE skipped: %s has no open OTE2 for this setup.", s.symbol);
+         return(false);
+      }
+      bool sealed = true;
+      if(!CRT_JournalSealReadState(s.symbol, s.biasTf, s.confirmTime, CRT_TRADE_MAGIC, sealed) ||
+         sealed)
+      {
+         CRT_OteGateRelease(gateToken);
+         PrintFormat("CRT OTE skipped: %s setup is sealed or its journal state is unavailable.", s.symbol);
+         return(false);
+      }
+      long currentMode = 0;
+      if(!SymbolInfoInteger(s.symbol, SYMBOL_TRADE_EXEMODE, currentMode) ||
+         currentMode != executionMode ||
+         (!CRT_OteExecutionModeSupported(currentMode) && !CRT_OteLimitModeSupported(currentMode)))
+      {
+         CRT_OteGateRelease(gateToken);
+         PrintFormat("CRT OTE skipped: %s execution mode changed.", s.symbol);
+         return(false);
+      }
+      if(comment == "CRT OTE2")
+      {
+         long modes = 0, expirations = 0;
+         if(!FreshSweeper(s) ||
+            (limitMode && (!SymbolInfoInteger(s.symbol, SYMBOL_ORDER_MODE, modes) ||
+                           !SymbolInfoInteger(s.symbol, SYMBOL_EXPIRATION_MODE, expirations) ||
+                           !CRT_OteLimitCapabilities(modes, expirations) ||
+                           !OteLimitHistoryClear(s, comment))))
+         {
+            CRT_OteGateRelease(gateToken);
+            return(false);
+         }
+         s.readySignalPrice = (limitMode ? worstPrice : price);
+      }
+      if(!CRT_TakeTradesEnabled())
+      {
+         CRT_OteGateRelease(gateToken);
+         if(comment == "CRT OTE2" && !CRT_OteGatePoll(s.symbol))
+         {
+            s.readySignalPrice = 0.0;
+            PrintFormat("CRT ready alert skipped: %s gate release is not confirmed.", s.symbol);
+         }
+         return(false);
+      }
+      if(limitMode)
+      {
+         SendOteLimit(s, isBuy, worstPrice, slPx, tpPx, lots, comment, gateToken);
+         return(false);
+      }
+      g_cf_trade.SetExpertMagicNumber(CRT_TRADE_MAGIC);
+      g_cf_trade.SetAsyncMode(false);
+      g_cf_trade.SetDeviationInPoints((ulong)deviation);
+      g_cf_trade.SetTypeFilling(ORDER_FILLING_FOK);
+      const string orderComment = CRT_OteGateComment(comment, s.biasTf, s.confirmTime);
+      if(comment == "CRT OTE2" && !FreshSweeper(s))
+      {
+         s.readySignalPrice = 0.0;
+         CRT_OteGateRelease(gateToken);
+         return(false);
+      }
+      const bool ok = isBuy
+                      ? g_cf_trade.Buy(lots, s.symbol, price, slPx, tpPx, orderComment)
+                      : g_cf_trade.Sell(lots, s.symbol, price, slPx, tpPx, orderComment);
+      const uint retcode = g_cf_trade.ResultRetcode();
+      const bool accepted = ok && (retcode == TRADE_RETCODE_DONE ||
+                                   retcode == TRADE_RETCODE_DONE_PARTIAL);
+      const double actualPrice = g_cf_trade.ResultPrice();
+      const double actualVolume = g_cf_trade.ResultVolume();
+      if(accepted &&
+         !CRT_OteReportedFillValid(isBuy, price, actualPrice, actualVolume, lots,
+                                   slPx, MidRange(s), tpPx, minDist, point, deviation))
+      {
+         if(comment == "CRT OTE2") s.readySignalPrice = 0.0;
+         PrintFormat("CRT OTE: %s fill details missing or outside protected band; gate locked for reconciliation.", s.symbol);
+         return(false);
+      }
+      if(comment == "CRT OTE2" &&
+         !CRT_OteReadyOrderAccepted(ok, retcode, g_cf_trade.ResultOrder(), g_cf_trade.ResultDeal()))
+         s.readySignalPrice = 0.0;
+      CRT_OteGateFinishResult(gateToken, retcode,
+                              g_cf_trade.ResultOrder(), g_cf_trade.ResultDeal());
+      if(!accepted)
+      {
+         PrintFormat("CRT OTE order not confirmed: %s ret=%u %s",
+                     s.symbol, retcode, g_cf_trade.ResultRetcodeDescription());
+         return(false);
+      }
+      lotsOut = actualVolume;
+      riskOut = riskMoney * actualVolume / lots;
+      return(true);
+   }
+
+   bool SendOte2Trade(SCRTEntrySlot &s, const double tp2,
+                      const double riskMoneyWanted)
+   {
+      const datetime closed = SweeperCloseTime(s);
+      const datetime nowCheck = TimeCurrent();
+      if(!s.ote2LateLogged && !s.ote2Taken && !s.ote2LimitAttempted &&
+         !s.logged && s.passTime > 0 && s.cisdTime > 0 && s.cisdClosed &&
+         closed > g_crtLiveAt && g_crtLiveAt > 0 && nowCheck > closed + 1)
+      {
+         s.ote2LateLogged = true;
+         PrintFormat("CRT OTE2 skipped: %s %s evaluated %d seconds after sweeper close; fresh entry window expired.",
+                     s.symbol, TfSpoken(s.biasTf), (int)(nowCheck - closed));
+      }
+      if(s.ote2Taken || s.passTime <= 0 || s.cisdTime <= 0 || !s.cisdClosed ||
+         !SweeperBarClosed(s) || !FreshSweeper(s))
          return(false);
 
-      g_cf_trade.SetExpertMagicNumber(CRT_TRADE_MAGIC);
-      g_cf_trade.SetDeviationInPoints(InpSlippagePoints);
-      g_cf_trade.SetTypeFillingBySymbol(s.symbol);
-      const bool ok = isBuy
-                      ? g_cf_trade.Buy(lots, s.symbol, price, slPx, tpPx, comment)
-                      : g_cf_trade.Sell(lots, s.symbol, price, slPx, tpPx, comment);
-      if(!ok)
+      const datetime now = TimeCurrent();
+      if(s.ote2OrderTry != 0 && (now - s.ote2OrderTry) < 15)
          return(false);
-      lotsOut = lots;
-      riskOut = riskMoney;
+
+      const double bid = SymbolInfoDouble(s.symbol, SYMBOL_BID);
+      const double ask = SymbolInfoDouble(s.symbol, SYMBOL_ASK);
+      if(bid <= 0.0 || ask <= 0.0)
+         return(false);
+
+      const bool isBuy = (s.bias == CRT_BULLISH);
+      const double price = isBuy ? ask : bid;
+      const double slPx = CRT_NormPx(s.symbol, s.oteSl);
+      const double tpPx = CRT_NormPx(s.symbol, tp2);
+      const double mid = MidRange(s);
+      const double point = SymbolInfoDouble(s.symbol, SYMBOL_POINT);
+      const long stops = SymbolInfoInteger(s.symbol, SYMBOL_TRADE_STOPS_LEVEL);
+      const double minDist = (stops > 0 && point > 0.0) ? stops * point : 0.0;
+      const bool geometryOk = isBuy
+         ? (slPx < price - minDist && mid > price && tpPx > price + minDist)
+         : (slPx > price + minDist && mid < price && mid > 0.0 && tpPx < price - minDist);
+      if(!s.ote2RiskChecked)
+      {
+         s.ote2RiskChecked = true;
+         s.ote2ReferencePrice = price;
+         s.ote2RiskQualified = geometryOk && CRT_OteMidRrQualified(isBuy, price, slPx, mid);
+      }
+      if(!geometryOk || !s.ote2RiskQualified ||
+         !CRT_OteBothMidRrQualified(isBuy, s.entry, price, slPx, mid))
+      {
+         s.ote2OrderTry = now;
+         PrintFormat("CRT OTE2 skipped: %s %s midpoint 2R check failed; OTE1=%.*f OTE2=%.*f SL=%.*f midpoint=%.*f.",
+                     s.symbol, TfSpoken(s.biasTf), (int)SymbolInfoInteger(s.symbol, SYMBOL_DIGITS), s.entry,
+                     (int)SymbolInfoInteger(s.symbol, SYMBOL_DIGITS), price,
+                     (int)SymbolInfoInteger(s.symbol, SYMBOL_DIGITS), slPx,
+                     (int)SymbolInfoInteger(s.symbol, SYMBOL_DIGITS), mid);
+         return(false);
+      }
+      if(!CRT_SpreadGood(s.symbol, price, slPx))
+         return(false);
+      double lots = 0.0, actualRisk = 0.0;
+      const bool entered = SendOteTrade(s, isBuy, price, slPx, tpPx, minDist,
+                                        riskMoneyWanted, "CRT OTE2", lots, actualRisk);
+      LogQualifiedReady(s);
+      if(!entered)
+      {
+         s.ote2OrderTry = now;
+         return(false);
+      }
+
+      s.ote2Taken = true;
+      s.ote2FillPrice = (g_cf_trade.ResultPrice() > 0.0 ?
+                          g_cf_trade.ResultPrice() : price);
+      s.ote2Time = now;
+      CRT_XmlSetEntry(PairName(s.symbol), TfSpoken(s.biasTf), s.confirmTime,
+                      s.ote2Time, s.ote2FillPrice, s.oteSl);
+      const int digits = (int)SymbolInfoInteger(s.symbol, SYMBOL_DIGITS);
+      Print("CRT OTE2 — ", PairName(s.symbol), " ",
+            (isBuy ? "BUY" : "SELL"), " at confirmation close @ ",
+            DoubleToString(s.ote2FillPrice, digits), " | SL ",
+            DoubleToString(slPx, digits), " | TP2 ",
+            DoubleToString(tpPx, digits), " lots ",
+            DoubleToString(lots, 2), " $", DoubleToString(actualRisk, 2));
       return(true);
+   }
+
+   void MarkBiasRuleClose(const string symbol)
+   {
+      if(HasOtePosition(symbol))
+         return;
+
+      int best = -1;
+      for(int i = 0; i < m_count; i++)
+      {
+         if(m_slot[i].symbol != symbol || !HasAnyEntry(m_slot[i]) ||
+            m_slot[i].xmlDone)
+            continue;
+         if(best < 0 || m_slot[i].confirmTime > m_slot[best].confirmTime)
+            best = i;
+      }
+      if(best < 0)
+         return;
+
+      CRT_XmlMarkRuleClose(PairName(symbol), TfSpoken(m_slot[best].biasTf),
+                           m_slot[best].confirmTime);
+      m_slot[best].xmlDone = true;
+      ClearCisdMark(m_slot[best]);
+   }
+
+   void ForceCloseMisalignedOtePositions()
+   {
+      if(!InpForceCloseMisalignedOte)
+         return;
+
+      static datetime lastCheck = 0;
+      static datetime lastFailureLog = 0;
+      const datetime now = TimeCurrent();
+      if(now == 0 || now == lastCheck)
+         return;
+      lastCheck = now;
+
+      string checkedSymbols[];
+      int checkedBias[];
+      int checkedRet[];
+      bool checkedReady[];
+
+      for(int i = PositionsTotal() - 1; i >= 0; i--)
+      {
+         const ulong ticket = PositionGetTicket(i);
+         if(ticket == 0 || !PositionSelectByTicket(ticket))
+            continue;
+
+         const string symbol = PositionGetString(POSITION_SYMBOL);
+         if((ulong)PositionGetInteger(POSITION_MAGIC) != CRT_TRADE_MAGIC ||
+            !CommentIsOTE(PositionGetString(POSITION_COMMENT)))
+            continue;
+
+         const long type = PositionGetInteger(POSITION_TYPE);
+         if(type != POSITION_TYPE_BUY && type != POSITION_TYPE_SELL)
+            continue;
+         const int positionSide = (type == POSITION_TYPE_BUY ? 1 : -1);
+
+         int cacheIndex = -1;
+         for(int k = 0; k < ArraySize(checkedSymbols); k++)
+         {
+            if(checkedSymbols[k] == symbol)
+            {
+               cacheIndex = k;
+               break;
+            }
+         }
+         if(cacheIndex < 0)
+         {
+            cacheIndex = ArraySize(checkedSymbols);
+            ArrayResize(checkedSymbols, cacheIndex + 1);
+            ArrayResize(checkedBias, cacheIndex + 1);
+            ArrayResize(checkedRet, cacheIndex + 1);
+            ArrayResize(checkedReady, cacheIndex + 1);
+            checkedSymbols[cacheIndex] = symbol;
+            checkedBias[cacheIndex] = 0;
+            checkedRet[cacheIndex] = 0;
+            CCRTTurtleBias panel;
+            checkedReady[cacheIndex] =
+               panel.Dirs(symbol, (ENUM_TIMEFRAMES)InpTurtleBiasTf,
+                          checkedBias[cacheIndex], checkedRet[cacheIndex]);
+         }
+         if(!checkedReady[cacheIndex])
+            continue;
+
+         const int requiredSide = (checkedBias[cacheIndex] != 0 ?
+                                   checkedBias[cacheIndex] :
+                                   checkedRet[cacheIndex]);
+         if(requiredSide == positionSide)
+            continue;
+
+         g_cf_trade.SetExpertMagicNumber(CRT_TRADE_MAGIC);
+         g_cf_trade.SetDeviationInPoints(InpSlippagePoints);
+         g_cf_trade.SetTypeFillingBySymbol(symbol);
+         const ulong deviation = (ulong)MathMax(0, InpSlippagePoints);
+         const bool closed = g_cf_trade.PositionClose(ticket, deviation);
+         const uint retcode = g_cf_trade.ResultRetcode();
+         if(!closed || (retcode != TRADE_RETCODE_DONE &&
+                        retcode != TRADE_RETCODE_DONE_PARTIAL))
+         {
+            if(lastFailureLog == 0 || now - lastFailureLog >= 30)
+            {
+               lastFailureLog = now;
+               PrintFormat("CRT rule guard: failed to close misaligned OTE #%I64u %s; Bias=%d Ret=%d; ret=%u %s",
+                           ticket, symbol, checkedBias[cacheIndex],
+                           checkedRet[cacheIndex], retcode,
+                           g_cf_trade.ResultRetcodeDescription());
+            }
+            continue;
+         }
+
+         PrintFormat("CRT rule guard: closed misaligned OTE #%I64u %s; side=%s Bias=%d Ret=%d",
+                     ticket, symbol,
+                     (positionSide > 0 ? "BUY" : "SELL"),
+                     checkedBias[cacheIndex], checkedRet[cacheIndex]);
+         MarkBiasRuleClose(symbol);
+      }
    }
 
    void Take(SCRTEntrySlot &s)
    {
-      if(!InpTakeTrades || !s.ready || s.taken)
+      RecoverOpenOtePositions(s);
+      if(!s.ready || s.xmlDone)
+         return;
+      if(s.bias != CRT_BULLISH && s.bias != CRT_BEARISH)
          return;
       if(!CRT_IsExecutionHost())
          return;
@@ -1717,14 +2419,16 @@ private:
          }
          return;
       }
-      ApplyStop(s); // Model 1A/1B
+      ApplyStop(s);
       const bool isBuy = (s.bias == CRT_BULLISH);
       // Turtle Bias / Ret only. Both Waiting → no take.
-      // Else setup side must match Bias OR Ret (same symbol).
+      // An active Bias takes precedence; use Ret Bias only while Bias waits.
       {
          int biasDir = 0, retDir = 0;
          CCRTTurtleBias panel;
-         panel.Dirs(s.symbol, (ENUM_TIMEFRAMES)InpTurtleBiasTf, biasDir, retDir);
+         if(!panel.Dirs(s.symbol, (ENUM_TIMEFRAMES)InpTurtleBiasTf,
+                        biasDir, retDir))
+            return;
          const int need = isBuy ? 1 : -1;
          if(biasDir == 0 && retDir == 0)
          {
@@ -1738,7 +2442,8 @@ private:
             }
             return;
          }
-         if(biasDir != need && retDir != need)
+         const bool aligned = (biasDir != 0 ? biasDir == need : retDir == need);
+         if(!aligned)
          {
             const datetime nowSkip = TimeCurrent();
             if(s.orderTry == 0 || (nowSkip - s.orderTry) >= 60)
@@ -1746,55 +2451,58 @@ private:
                s.orderTry = nowSkip;
                Print("CRT trade — skip ", PairName(s.symbol), " ",
                      TfSpoken(s.biasTf), " ", (isBuy ? "BUY" : "SELL"),
-                     " not aligned with Bias(", IntegerToString(biasDir),
+                     " not aligned with active Bias(", IntegerToString(biasDir),
                      ")/Ret(", IntegerToString(retDir), ")");
             }
             return;
          }
       }
-      // Order TP is always TP2 (full CRT). TP1 is managed as 50% bank + BE.
+      // Order TP starts at the full CRT; midpoint activates trailing.
       const double tp2 = TpFull(s);
-      // Always Model 1A + 1B together.
-      if(!Model1BothOk(s, tp2))
+      if(!OteLegOk(s, s.oteSl, tp2))
          return;
-      // Do not take unless M1B offers at least 1:3 to full CRT (TP2).
+      const double riskPerLeg = CRT_RiskMoneyTarget() * 0.5;
+
+      // OTE2 enters at market after both confirmation and sweeper close.
+      if(!s.ote2Taken && !s.tp1Done && !s.midTrail &&
+         s.passTime > 0 && s.cisdClosed)
+         SendOte2Trade(s, tp2, riskPerLeg);
+
+      // OTE keeps its original retest entry and may coexist with OTE2.
+      if(!CRT_TakeTradesEnabled() || s.taken || !s.ote2Taken ||
+         !HasSetupOte2(s, s.bias == CRT_BULLISH) ||
+         s.tp1Done || s.midTrail || !LiveTagged(s))
+         return;
+
+      // OTE uses the OTE2 qualification; its retest entry is more favorable.
+      if(!s.ote2RiskChecked || !s.ote2RiskQualified)
       {
-         const double m1bRr = LegRr(s.entry, s.slB, tp2);
-         if(m1bRr + 1.0e-12 < 3.0)
+         const datetime nowSkip = TimeCurrent();
+         if(s.orderTry == 0 || (nowSkip - s.orderTry) >= 60)
          {
-            const datetime nowSkip = TimeCurrent();
-            if(s.orderTry == 0 || (nowSkip - s.orderTry) >= 60)
-            {
-               s.orderTry = nowSkip;
-               Print("CRT trade — skip ", PairName(s.symbol), " ",
-                     TfSpoken(s.biasTf), " M1B RR 1:",
-                     DoubleToString(m1bRr, 2), " < 1:3 (TP2)");
-            }
-            return;
+            s.orderTry = nowSkip;
+            const double ote2Rr = LegRr(s.ote2ReferencePrice, s.oteSl, MidRange(s));
+            Print("CRT trade — skip ", PairName(s.symbol), " ",
+                  TfSpoken(s.biasTf), " OTE: OTE2 RR 1:",
+                  DoubleToString(ote2Rr, 2),
+                  " below 1:2 (CRT midpoint)");
          }
+         return;
       }
-      if(!CRT_SpreadGood(s.symbol, s.entry, s.sl) ||
-         !CRT_SpreadGood(s.symbol, s.entry, s.slB))
-         return;
-      if(!LiveTagged(s))
-         return;
 
       const double bid = SymbolInfoDouble(s.symbol, SYMBOL_BID);
       const double ask = SymbolInfoDouble(s.symbol, SYMBOL_ASK);
       if(bid <= 0.0 || ask <= 0.0)
          return;
-      // Retest gate: at shared entry, still beyond the tighter (1A) SL.
+      // Retest gate: price must remain beyond the OTE stop.
       if(isBuy)
       {
-         if(!(ask <= s.entry && bid > s.sl))
+         if(!(ask <= s.entry && bid > s.oteSl))
             return;
       }
-      else
-      {
-         if(!(bid >= s.entry && ask < s.sl))
-            return;
-      }
-      if(CRT_SymbolHasPosition(s.symbol))
+      else if(!(bid >= s.entry && ask < s.oteSl))
+         return;
+      if(!CRT_SpreadGood(s.symbol, s.entry, s.oteSl))
          return;
 
       const datetime now = TimeCurrent();
@@ -1802,71 +2510,57 @@ private:
          return;
 
       const double price = isBuy ? ask : bid;
+      const double mid = MidRange(s);
+      if(!CRT_OteMidRrQualified(isBuy, price, s.oteSl, mid))
+         return;
       const double tpPx = CRT_NormPx(s.symbol, tp2);
       const double point = SymbolInfoDouble(s.symbol, SYMBOL_POINT);
       const long stops = SymbolInfoInteger(s.symbol, SYMBOL_TRADE_STOPS_LEVEL);
       const double minDist = (stops > 0 && point > 0.0) ? stops * point : 0.0;
-
-      // Split TotalRisk equally: each Model 1 leg gets RiskPerEntry.
-      const double riskEach = CRT_RiskPerEntry();
-      double lotsA = 0.0, riskA = 0.0, lotsB = 0.0, riskB = 0.0;
-
-      // Preflight both legs — never send only one (always 1A + 1B).
-      double preA = 0.0, preRA = 0.0, preB = 0.0, preRB = 0.0;
-      const double slA = CRT_NormPx(s.symbol, s.sl);
-      const double slB = CRT_NormPx(s.symbol, s.slB);
-      if(!CRT_CalcLotsRisk(s.symbol, isBuy, price, slA, riskEach, preA, preRA) ||
-         !CRT_CalcLotsRisk(s.symbol, isBuy, price, slB, riskEach, preB, preRB))
+      double preLots = 0.0, preRisk = 0.0;
+      const double oteSl = CRT_NormPx(s.symbol, s.oteSl);
+      if(!CRT_CalcLotsRisk(s.symbol, isBuy, price, oteSl, riskPerLeg,
+                           preLots, preRisk))
       {
          s.orderTry = now;
-         Print("CRT trade — ", s.symbol, " Model1A+1B lot preflight failed. Not sent.");
+         Print("CRT OTE trade — ", s.symbol, " lot preflight failed. Not sent.");
          return;
       }
 
-      const bool okA = SendModel1Leg(s, isBuy, price, s.sl, tpPx, minDist,
-                                     riskEach, "CRT M1A", lotsA, riskA);
-      const bool okB = SendModel1Leg(s, isBuy, price, s.slB, tpPx, minDist,
-                                     riskEach, "CRT M1B", lotsB, riskB);
-      if(!okA || !okB)
+      double lots = 0.0, actualRisk = 0.0;
+      if(!SendOteTrade(s, isBuy, price, s.oteSl, tpPx, minDist,
+                       riskPerLeg, "CRT OTE", lots, actualRisk))
       {
          s.orderTry = now;
-         Print("CRT trade — ", s.symbol, " Model1A/1B incomplete A=",
-               (okA ? "OK" : "FAIL"), " B=", (okB ? "OK" : "FAIL"),
-               " ret=", g_cf_trade.ResultRetcode(), " ",
-               g_cf_trade.ResultRetcodeDescription());
-         // Still mark taken if either filled so we do not double-spam orders.
-         if(!okA && !okB)
-            return;
+         return;
       }
 
       s.taken = true;
-      s.fillPrice = price;
+      s.fillPrice = (g_cf_trade.ResultPrice() > 0.0 ?
+                     g_cf_trade.ResultPrice() : price);
       s.tp1Done = false;
       s.tp1Time = 0;
-      s.earlyBe = false;
+      s.midBeDone = false;
       s.midTrail = false;
-      s.m1aSlHit = false;
-      s.m1bLockDone = false;
       if(s.retestTime <= 0)
          s.retestTime = now;
       CRT_XmlSetEntry(PairName(s.symbol), TfSpoken(s.biasTf), s.confirmTime,
-                      s.retestTime, price, Model1WiderSl(s));
+                      s.retestTime, price, s.oteSl);
       const int digits = (int)SymbolInfoInteger(s.symbol, SYMBOL_DIGITS);
       const string side = isBuy ? "BUY" : "SELL";
       const double tp1Px = CRT_NormPx(s.symbol, MidRange(s));
       Print("CRT trade — ", PairName(s.symbol), " ", side, " ", TfSpoken(s.biasTf),
             ".crt | ", TfSpoken(s.cisdTf), " Confirm | filled @ ",
             DoubleToString(price, digits),
-            " | M1A ", (okA ? "OK" : "FAIL"), " SL ", DoubleToString(s.sl, digits),
-            " lots ", DoubleToString(lotsA, 2), " $", DoubleToString(riskA, 2),
-            " | M1B ", (okB ? "OK" : "FAIL"), " SL ", DoubleToString(s.slB, digits),
-            " lots ", DoubleToString(lotsB, 2), " $", DoubleToString(riskB, 2),
+            " | OTE SL ", DoubleToString(s.oteSl, digits),
+            " lots ", DoubleToString(lots, 2), " $", DoubleToString(actualRisk, 2),
             " | TP1 ", DoubleToString(tp1Px, digits),
             " TP2 ", DoubleToString(tpPx, digits));
    }
 
    void TrackXml(SCRTEntrySlot &s)
    {
+      RecoverOpenOtePositions(s);
       if(s.xmlDone || s.confirmTime <= 0)
       {
          if(s.xmlDone)
@@ -1899,7 +2593,8 @@ private:
       // TP W/O CISD only AFTER sweeper close AND in-window CISD+confirm failed.
       // While the sweeper is still forming, CISD/confirm are still part of it —
       // never journal "without CISD" during that window.
-      if(!s.xmlDone && !s.ready && s.confirmTime > 0 &&
+      if(!s.xmlDone && !s.ready && !HasAnyEntry(s) &&
+         !HasOtePosition(s.symbol) && s.confirmTime > 0 &&
          SweeperBarClosed(s) &&
          (s.bias == CRT_BULLISH || s.bias == CRT_BEARISH))
       {
@@ -1928,55 +2623,41 @@ private:
          }
       }
 
-      // No TP/SL until retest. Arm only from retest bar forward (not from confirm).
-      LatchRetest(s);
-      if(s.retestTime <= 0)
+      // A ready signal without a broker entry is not a trade outcome.
+      if(!HasAnyEntry(s))
          return;
 
-      // Mid: M1A RR≥1:4 → SwingTrail (no bank); else TP1 50%+BE → TP2.
-      // M1A SL + M1B live: at 1:2.5R lock M1B SL to 1:2R, run to TP2.
+      // OTE uses its retest time; OTE2 management starts at its fill.
+      LatchRetest(s);
+      datetime managementStart = 0;
+      if(s.taken && s.retestTime > 0)
+         managementStart = s.retestTime;
+      if(s.ote2Taken && s.ote2Time > 0 &&
+         (managementStart <= 0 || s.ote2Time < managementStart))
+         managementStart = s.ote2Time;
+      if(managementStart <= 0 && s.retestTime > 0)
+         managementStart = s.retestTime;
+      if(managementStart <= 0)
+         return;
+
       if(s.ready && s.cisdClosed && s.passTime > 0 && s.cisdTime > 0)
       {
          const double mid = MidRange(s);
          const double full = TpFull(s);
          const double pt = SymbolInfoDouble(s.symbol, SYMBOL_POINT);
 
-         SyncLiveLegs(s);
-
-         // 0) M1A reaches 1:4R while CRT mid still ahead → BE both (no bank).
-         ManageEarlyBeBoth(s);
-
-         // 1) CRT mid — branch on M1A RR at mid.
-         if(!s.tp1Done && !s.midTrail && mid > 0.0)
+         const double bid = SymbolInfoDouble(s.symbol, SYMBOL_BID);
+         const double ask = SymbolInfoDouble(s.symbol, SYMBOL_ASK);
+         const bool midHit = mid > 0.0 && bid > 0.0 && ask > 0.0 &&
+            (s.bias == CRT_BULLISH ? bid >= mid : ask <= mid);
+         if(midHit && !s.midTrail && HasAnyEntry(s) && HasOtePosition(s.symbol))
          {
-            const double px = (s.fillPrice > 0.0) ? s.fillPrice : s.entry;
-            const bool tp1Ahead = (px > 0.0) &&
-                                  ((s.bias == CRT_BULLISH && mid > px) ||
-                                   (s.bias == CRT_BEARISH && mid < px));
-            if(!tp1Ahead)
-            {
-               s.tp1Done = true;
-               s.tp1Time = TimeCurrent();
-               CRT_XmlMarkTp1Banked(pair, tf, s.confirmTime, Tp1DualComment(s));
-               Print("CRT TP1 — ", PairName(s.symbol), " skipped (entry past mid); → TP2");
-            }
-            else
-            {
-               const double lo = (pt > 0.0) ? (mid - pt) : (mid * 0.999999);
-               const double hi = (pt > 0.0) ? (mid + pt) : (mid * 1.000001);
-               const double tpHi = (s.bias == CRT_BULLISH) ? mid : hi;
-               const double tpLo = (s.bias == CRT_BULLISH) ? lo : mid;
-               if(CRT_XmlHitTpNow(s.symbol, s.biasTf, s.bias, s.retestTime, tpHi, tpLo))
-               {
-                  const double slA = Model1TighterSl(s);
-                  const double m1aRr = LegRr(px, slA, mid);
-                  if(m1aRr + 1.0e-12 >= 4.0)
-                     ArmMidTrail(s, pair, tf, m1aRr);
-                  else
-                     BankTp1(s, pair, tf);
-               }
-            }
+            ArmMidTrail(s, pair, tf, WorstOpenOteRr(s, mid));
          }
+         else if(s.midTrail)
+            ArmMidTrail(s, pair, tf, 0.0);
+         if(s.midTrail && !s.midBeDone)
+            MoveOtePositionsToBreakeven(s);
 
          // 2) TP2 / Full TP — entire CRT extreme closes the setup.
          if(full > 0.0)
@@ -1985,10 +2666,12 @@ private:
             const double hi = (pt > 0.0) ? (full + pt) : (full * 1.000001);
             const double tpHi = (s.bias == CRT_BULLISH) ? full : hi;
             const double tpLo = (s.bias == CRT_BULLISH) ? lo : full;
-            if(CRT_XmlHitTpNow(s.symbol, s.biasTf, s.bias, s.retestTime, tpHi, tpLo))
+            if(!HasOtePosition(s.symbol) &&
+               CRT_XmlHitTpNow(s.symbol, s.biasTf, s.bias,
+                               managementStart, tpHi, tpLo))
             {
                CRT_XmlMarkTpFull(pair, tf, s.confirmTime,
-                                 FullTpDualComment(s, s.tp1Done));
+                                 FullTpOteComment(s, s.tp1Done));
                CRT_BiasMarkSpent(s.symbol, s.biasTf, s.confirmTime); // Full TP ends bias
                s.xmlDone = true;
                ClearCisdMark(s);
@@ -1998,63 +2681,29 @@ private:
             }
          }
 
-         // 3) SL — 1A can die first (journal mid-update); setup fails on wider 1B.
+         // 3) OTE stop or the ratcheted profit-lock closes the setup.
          ApplyStop(s);
          const ENUM_TIMEFRAMES slTf = (s.cisdTf != PERIOD_CURRENT) ? s.cisdTf : s.biasTf;
-         datetime slSince = s.retestTime;
-         if((s.tp1Done || s.earlyBe) && s.tp1Time > 0)
+         datetime slSince = managementStart;
+         if(s.midBeDone && s.tp1Time > 0)
             slSince = s.tp1Time;
 
-         // 3a) M1A SL while M1B still open → update Result now (row stays live).
-         // Skip after TP1 bank (both already BE). Mid-trail keeps M1A SL live.
-         if(!s.tp1Done && !s.m1aSlHit)
+         double slWatch = s.oteSl;
+         if(s.midBeDone)
          {
-            const double slA = Model1TighterSl(s);
-            const double slB = Model1WiderSl(s);
-            if(slA > 0.0 && slB > 0.0 && MathAbs(slA - slB) > 0.0 &&
-               CRT_XmlHitSlNow(s.symbol, slTf, s.bias, slSince, slA) &&
-               !CRT_XmlHitSlNow(s.symbol, slTf, s.bias, slSince, slB))
-            {
-               s.m1aSlHit = true;
-               CRT_XmlMarkM1aStopped(pair, tf, s.confirmTime);
-               Print("CRT journal — ", PairName(s.symbol), " ", tf,
-                     " M1A SL | M1B still open");
-            }
+            slWatch = mid;
          }
-
-         // 3a2) After M1A dies: at M1B 1:2.5R lock SL to 1:2R, keep TP2.
-         ManageM1bLock(s);
-
-         // 3b) Wider stop (1B) or BE after early-1:4 / TP1 → final Result.
-         double slWatch = Model1WiderSl(s);
-         if(s.tp1Done || s.earlyBe)
-         {
-            const double be = (s.fillPrice > 0.0) ? s.fillPrice : s.entry;
-            if(be > 0.0)
-               slWatch = be;
-         }
-         else if(s.m1bLockDone)
-         {
-            const double px = (s.fillPrice > 0.0) ? s.fillPrice : s.entry;
-            const double riskB = MathAbs(px - Model1WiderSl(s));
-            if(px > 0.0 && riskB > 0.0)
-            {
-               if(s.bias == CRT_BULLISH)
-                  slWatch = px + 2.0 * riskB;
-               else if(s.bias == CRT_BEARISH)
-                  slWatch = px - 2.0 * riskB;
-            }
-         }
-         if(slWatch > 0.0 &&
+         if(slWatch > 0.0 && !HasOtePosition(s.symbol) &&
             CRT_XmlHitSlNow(s.symbol, slTf, s.bias, slSince, slWatch))
          {
-            // After early BE / TP1: journal BE (with M1A/M1B RR), not SL.
-            if(s.tp1Done || s.earlyBe)
+            if(s.midBeDone)
             {
-               const string beOut = BeDualOutcome(s);
-               CRT_XmlMarkFail(pair, tf, s.confirmTime, beOut,
-                               beOut + " — runner stopped at entry");
+               CRT_XmlMarkFail(pair, tf, s.confirmTime, "Midpoint Stop",
+                               "OTE runner stopped at CRT midpoint");
             }
+            else if(s.tp1Done)
+               CRT_XmlMarkFail(pair, tf, s.confirmTime, "SL Hit",
+                               "OTE SL Hit — breakeven was not confirmed");
             else
                CRT_XmlMarkFail(pair, tf, s.confirmTime);
             CRT_BiasMarkSpent(s.symbol, s.biasTf, s.confirmTime); // SL/BE ends bias
@@ -2066,157 +2715,188 @@ private:
       }
    }
 
-   // M1A 1:4R before CRT mid → move both legs SL to entry (full size, TP kept).
-   void ManageEarlyBeBoth(SCRTEntrySlot &s)
+   bool MidAheadOfAllEntries(const SCRTEntrySlot &s, const double mid) const
    {
-      if(s.earlyBe || s.tp1Done || s.midTrail || s.xmlDone || s.m1aSlHit)
-         return;
-
-      const double entry = (s.fillPrice > 0.0) ? s.fillPrice : s.entry;
-      const double slA = Model1TighterSl(s);
-      const double mid = MidRange(s);
-      const double risk = MathAbs(entry - slA);
-      if(entry <= 0.0 || slA <= 0.0 || risk <= 0.0 || mid <= 0.0)
-         return;
-
-      // Only when mid is still ahead of entry (otherwise mid path owns it).
-      const bool midAhead = (s.bias == CRT_BULLISH && mid > entry) ||
-                            (s.bias == CRT_BEARISH && mid < entry);
-      if(!midAhead)
-         return;
-
-      const double r4 = 4.0 * risk;
-      double lvl4 = 0.0;
-      bool hit4 = false;
-      bool midAlready = false;
-
-      if(s.bias == CRT_BULLISH)
+      bool found = false;
+      for(int i = PositionsTotal() - 1; i >= 0; i--)
       {
-         lvl4 = entry + r4;
-         // 1:4 must be before mid — else mid arrives first.
-         if(lvl4 + 1.0e-12 >= mid)
-            return;
-         const double bid = SymbolInfoDouble(s.symbol, SYMBOL_BID);
-         if(bid > 0.0 && bid + 1.0e-12 >= mid)
-            midAlready = true;
-         if(bid > 0.0 && bid + 1.0e-12 >= lvl4)
-            hit4 = true;
-         else if(CRT_XmlHitTpNow(s.symbol, s.biasTf, s.bias, s.retestTime, lvl4, entry))
-            hit4 = true;
-         if(CRT_XmlHitTpNow(s.symbol, s.biasTf, s.bias, s.retestTime, mid, entry))
-            midAlready = true;
+         const ulong ticket = PositionGetTicket(i);
+         if(ticket == 0 || !PositionSelectByTicket(ticket))
+            continue;
+         if(PositionGetString(POSITION_SYMBOL) != s.symbol ||
+            (ulong)PositionGetInteger(POSITION_MAGIC) != CRT_TRADE_MAGIC ||
+            !CommentIsOTE(PositionGetString(POSITION_COMMENT)))
+            continue;
+         const double open = PositionGetDouble(POSITION_PRICE_OPEN);
+         if(open <= 0.0)
+            continue;
+         found = true;
+         if((s.bias == CRT_BULLISH && mid <= open) ||
+            (s.bias == CRT_BEARISH && mid >= open))
+            return(false);
       }
-      else if(s.bias == CRT_BEARISH)
-      {
-         lvl4 = entry - r4;
-         if(lvl4 - 1.0e-12 <= mid)
-            return;
-         const double ask = SymbolInfoDouble(s.symbol, SYMBOL_ASK);
-         if(ask > 0.0 && ask - 1.0e-12 <= mid)
-            midAlready = true;
-         if(ask > 0.0 && ask - 1.0e-12 <= lvl4)
-            hit4 = true;
-         else if(CRT_XmlHitTpNow(s.symbol, s.biasTf, s.bias, s.retestTime, entry, lvl4))
-            hit4 = true;
-         if(CRT_XmlHitTpNow(s.symbol, s.biasTf, s.bias, s.retestTime, entry, mid))
-            midAlready = true;
-      }
-      if(!hit4 || midAlready || lvl4 <= 0.0)
-         return;
+      if(found)
+         return(true);
 
-      s.earlyBe = true;
-      if(s.tp1Time <= 0)
+      if(s.taken && s.fillPrice > 0.0 &&
+         ((s.bias == CRT_BULLISH && mid <= s.fillPrice) ||
+          (s.bias == CRT_BEARISH && mid >= s.fillPrice)))
+         return(false);
+      if(s.ote2Taken && s.ote2FillPrice > 0.0 &&
+         ((s.bias == CRT_BULLISH && mid <= s.ote2FillPrice) ||
+          (s.bias == CRT_BEARISH && mid >= s.ote2FillPrice)))
+         return(false);
+      const double entry = (s.taken && s.fillPrice > 0.0) ?
+                           s.fillPrice : s.ote2FillPrice;
+      if(entry > 0.0)
+         return(s.bias == CRT_BULLISH ? mid > entry : mid < entry);
+      return(s.entry > 0.0 &&
+             (s.bias == CRT_BULLISH ? mid > s.entry : mid < s.entry));
+   }
+
+   double WorstOpenOteRr(const SCRTEntrySlot &s, const double target) const
+   {
+      double worst = 1.0e100;
+      bool found = false;
+      for(int i = PositionsTotal() - 1; i >= 0; i--)
+      {
+         const ulong ticket = PositionGetTicket(i);
+         if(ticket == 0 || !PositionSelectByTicket(ticket))
+            continue;
+         if(PositionGetString(POSITION_SYMBOL) != s.symbol ||
+            (ulong)PositionGetInteger(POSITION_MAGIC) != CRT_TRADE_MAGIC ||
+            !CommentIsOTE(PositionGetString(POSITION_COMMENT)))
+            continue;
+         const double open = PositionGetDouble(POSITION_PRICE_OPEN);
+         const double rr = LegRr(open, s.oteSl, target);
+         if(rr <= 0.0)
+            return(0.0);
+         if(rr < worst)
+            worst = rr;
+         found = true;
+      }
+      if(found)
+         return(worst);
+
+      if(s.taken && s.fillPrice > 0.0)
+         worst = MathMin(worst, LegRr(s.fillPrice, s.oteSl, target));
+      if(s.ote2Taken && s.ote2FillPrice > 0.0)
+         worst = MathMin(worst, LegRr(s.ote2FillPrice, s.oteSl, target));
+      if(worst < 1.0e100)
+         return(worst);
+      return(LegRr(s.entry, s.oteSl, target));
+   }
+
+   bool MoveOtePositionsToBreakeven(SCRTEntrySlot &s)
+   {
+      bool allMoved = true;
+      bool found = false;
+      g_cf_trade.SetExpertMagicNumber(CRT_TRADE_MAGIC);
+      g_cf_trade.SetDeviationInPoints(InpSlippagePoints);
+      g_cf_trade.SetTypeFillingBySymbol(s.symbol);
+
+      for(int i = PositionsTotal() - 1; i >= 0; i--)
+      {
+         const ulong ticket = PositionGetTicket(i);
+         if(ticket == 0 || !PositionSelectByTicket(ticket))
+            continue;
+         if(PositionGetString(POSITION_SYMBOL) != s.symbol ||
+            (ulong)PositionGetInteger(POSITION_MAGIC) != CRT_TRADE_MAGIC ||
+            !CommentIsOTE(PositionGetString(POSITION_COMMENT)))
+            continue;
+
+         found = true;
+         const double currentSl = PositionGetDouble(POSITION_SL);
+         const double tp = PositionGetDouble(POSITION_TP);
+         const double tickSize = SymbolInfoDouble(s.symbol, SYMBOL_TRADE_TICK_SIZE);
+         const double mid = MidRange(s);
+         const double stop = tickSize > 0.0
+            ? (s.bias == CRT_BULLISH ? MathCeil(mid / tickSize - 1.0e-10)
+                                     : MathFloor(mid / tickSize + 1.0e-10)) * tickSize
+            : mid;
+         const double be = CRT_NormPx(s.symbol, stop);
+         const bool alreadyAtOrBeyondBe = (s.bias == CRT_BULLISH ?
+            currentSl >= be : (currentSl > 0.0 && currentSl <= be));
+         if(alreadyAtOrBeyondBe)
+            continue;
+
+         if(be <= 0.0)
+         {
+            allMoved = false;
+            Print("CRT midpoint stop — modify failed ticket=",
+                  IntegerToString((long)ticket), " invalid midpoint price.");
+            continue;
+         }
+         const bool modified = g_cf_trade.PositionModify(ticket, be, tp);
+         const uint retcode = g_cf_trade.ResultRetcode();
+         if(!modified || (retcode != TRADE_RETCODE_DONE &&
+                          retcode != TRADE_RETCODE_NO_CHANGES))
+         {
+            allMoved = false;
+            Print("CRT midpoint stop — modify failed ticket=",
+                  IntegerToString((long)ticket), " ret=",
+                  retcode, " ", g_cf_trade.ResultRetcodeDescription());
+         }
+      }
+      s.midBeDone = allMoved;
+      if(!found)
+         s.midBeDone = true;
+      if(s.midBeDone && s.tp1Time <= 0)
          s.tp1Time = TimeCurrent();
-      const int digits = (int)SymbolInfoInteger(s.symbol, SYMBOL_DIGITS);
-      Print("CRT early BE — ", PairName(s.symbol), " ", TfSpoken(s.biasTf),
-            " M1A 1:4 before mid @ ", DoubleToString(lvl4, digits),
-            " → both SL→entry (no bank)");
-
-      if(!InpTakeTrades || !s.taken)
-         return;
-
-      const double be = CRT_NormPx(s.symbol, entry);
-      const double tpKeepPlan = CRT_NormPx(s.symbol, TpFull(s));
-      g_cf_trade.SetExpertMagicNumber(CRT_TRADE_MAGIC);
-      g_cf_trade.SetDeviationInPoints(InpSlippagePoints);
-      g_cf_trade.SetTypeFillingBySymbol(s.symbol);
-
-      for(int i = PositionsTotal() - 1; i >= 0; i--)
-      {
-         const ulong t = PositionGetTicket(i);
-         if(t == 0 || !PositionSelectByTicket(t))
-            continue;
-         if(PositionGetString(POSITION_SYMBOL) != s.symbol)
-            continue;
-         if((ulong)PositionGetInteger(POSITION_MAGIC) != CRT_TRADE_MAGIC)
-            continue;
-
-         const double openPx = PositionGetDouble(POSITION_PRICE_OPEN);
-         if(s.fillPrice <= 0.0 && openPx > 0.0)
-            s.fillPrice = openPx;
-         const double useBe = CRT_NormPx(s.symbol,
-                                        (s.fillPrice > 0.0) ? s.fillPrice : openPx);
-         const double curTp = PositionGetDouble(POSITION_TP);
-         const double useTp = (curTp > 0.0) ? curTp : tpKeepPlan;
-         if(useBe <= 0.0)
-            continue;
-         if(!g_cf_trade.PositionModify(t, useBe, useTp))
-            Print("CRT early BE — modify failed ticket=",
-                  IntegerToString((long)t), " ret=",
-                  g_cf_trade.ResultRetcode(), " ",
-                  g_cf_trade.ResultRetcodeDescription());
-      }
+      return(s.midBeDone);
    }
 
-   // Live: M1A ticket gone while M1B still open → treat as M1A SL.
-   void SyncLiveLegs(SCRTEntrySlot &s)
+   double FirstBreakEvenLevel(const SCRTEntrySlot &s) const
    {
-      if(!s.taken || s.m1aSlHit || s.tp1Done || s.xmlDone)
-         return;
-
-      bool hasA = false;
-      bool hasB = false;
+      double level = 0.0;
       for(int i = PositionsTotal() - 1; i >= 0; i--)
       {
-         const ulong t = PositionGetTicket(i);
-         if(t == 0 || !PositionSelectByTicket(t))
+         const ulong ticket = PositionGetTicket(i);
+         if(ticket == 0 || !PositionSelectByTicket(ticket))
             continue;
-         if(PositionGetString(POSITION_SYMBOL) != s.symbol)
+         if(PositionGetString(POSITION_SYMBOL) != s.symbol ||
+            (ulong)PositionGetInteger(POSITION_MAGIC) != CRT_TRADE_MAGIC ||
+            !CommentIsOTE(PositionGetString(POSITION_COMMENT)))
             continue;
-         if((ulong)PositionGetInteger(POSITION_MAGIC) != CRT_TRADE_MAGIC)
+         const double open = PositionGetDouble(POSITION_PRICE_OPEN);
+         if(open <= 0.0)
             continue;
-         const string c = PositionGetString(POSITION_COMMENT);
-         if(CommentIsM1A(c))
-            hasA = true;
-         if(CommentIsM1B(c))
-            hasB = true;
+         if(level <= 0.0 ||
+            (s.bias == CRT_BULLISH ? open > level : open < level))
+            level = open;
       }
-      if(!hasA && hasB)
-      {
-         s.m1aSlHit = true;
-         CRT_XmlMarkM1aStopped(PairName(s.symbol), TfSpoken(s.biasTf), s.confirmTime);
-         Print("CRT live — ", PairName(s.symbol), " M1A closed | M1B still open");
-      }
+      if(level > 0.0)
+         return(level);
+      if(s.taken && s.fillPrice > 0.0)
+         level = s.fillPrice;
+      if(s.ote2Taken && s.ote2FillPrice > 0.0 &&
+         (level <= 0.0 ||
+          (s.bias == CRT_BULLISH ? s.ote2FillPrice > level :
+                                   s.ote2FillPrice < level)))
+         level = s.ote2FillPrice;
+      return(level > 0.0 ? level : s.entry);
    }
 
-   // Mid hit with M1A ≥1:4 RR: arm SwingTrail on M1A only — no 50% bank.
    void ArmMidTrail(SCRTEntrySlot &s, const string pair, const string tf,
-                    const double m1aRr)
+                    const double oteRr)
    {
-      if(s.midTrail || s.tp1Done)
+      if(s.tp1Done)
          return;
 
-      s.midTrail = true;
-      s.tp1Time = TimeCurrent();
-      const string note = StringFormat(
-         "Mid trail M1A 1:%d — no 50%% bank; SwingTrail on",
-         (int)MathRound(m1aRr));
-      CRT_XmlMarkTp1Banked(pair, tf, s.confirmTime, note);
-      Print("CRT mid trail — ", PairName(s.symbol), " ", tf,
-            " M1A RR≈1:", DoubleToString(m1aRr, 2),
-            " ≥1:4 → SwingTrail (no 50% bank)");
+      if(!s.midTrail)
+      {
+         s.midTrail = true;
+         s.tp1Time = TimeCurrent();
+         const string note = StringFormat(
+            "Mid trail OTE 1:%d — no 50%% bank; SwingTrail on",
+            (int)MathRound(oteRr));
+         CRT_XmlMarkTp1Banked(pair, tf, s.confirmTime, note);
+         Print("CRT mid trail — ", PairName(s.symbol), " ", tf,
+               " OTE RR≈1:", DoubleToString(oteRr, 2),
+               " → SwingTrail (no 50% bank)");
+      }
 
-      if(!InpTakeTrades || !s.taken)
+      if(!HasAnyEntry(s))
          return;
 
       g_cf_trade.SetExpertMagicNumber(CRT_TRADE_MAGIC);
@@ -2232,112 +2912,47 @@ private:
             continue;
          if((ulong)PositionGetInteger(POSITION_MAGIC) != CRT_TRADE_MAGIC)
             continue;
-         if(!CommentIsM1A(PositionGetString(POSITION_COMMENT)))
+         if(!CommentIsOTE(PositionGetString(POSITION_COMMENT)))
             continue;
 
+         const ulong positionId = (ulong)PositionGetInteger(POSITION_IDENTIFIER);
+         if(!CRT_OteSaveMidStop(positionId, MidRange(s)))
+            continue;
          // Same key MTA reads — arms SwingTrail on next manage tick.
-         GlobalVariableSet("CF_RUN_" + IntegerToString((long)t), 1.0);
+         const string runKey = "CF_RUN_" + IntegerToString((long)t);
+         ResetLastError();
+         if(!GlobalVariableCheck(runKey) && GlobalVariableSet(runKey, 1.0) <= 0)
+         {
+            PrintFormat("CRT mid trail — could not persist runner ticket #%I64u: error=%d",
+                        t, GetLastError());
+            continue;
+         }
          const double curSl = PositionGetDouble(POSITION_SL);
          const double curTp = PositionGetDouble(POSITION_TP);
          if(curTp > 0.0)
          {
-            if(!g_cf_trade.PositionModify(t, curSl, 0.0))
+            const bool modified = g_cf_trade.PositionModify(t, curSl, 0.0);
+            const uint retcode = g_cf_trade.ResultRetcode();
+            if(!modified || (retcode != TRADE_RETCODE_DONE &&
+                             retcode != TRADE_RETCODE_NO_CHANGES))
                Print("CRT mid trail — clear TP failed ticket=",
                      IntegerToString((long)t), " ret=",
-                     g_cf_trade.ResultRetcode());
+                     retcode);
          }
       }
    }
 
-   // After M1A SL: when M1B reaches 1:2.5R, lock SL at 1:2R and keep TP2.
-   void ManageM1bLock(SCRTEntrySlot &s)
-   {
-      if(!s.m1aSlHit || s.m1bLockDone || s.tp1Done || s.xmlDone)
-         return;
-
-      const double entry = (s.fillPrice > 0.0) ? s.fillPrice : s.entry;
-      const double slB = Model1WiderSl(s);
-      const double risk = MathAbs(entry - slB);
-      if(entry <= 0.0 || slB <= 0.0 || risk <= 0.0)
-         return;
-
-      const double trigger = 2.5 * risk;
-      const double lockDist = 2.0 * risk;
-      double lockSl = 0.0;
-      bool hit = false;
-      if(s.bias == CRT_BULLISH)
-      {
-         lockSl = entry + lockDist;
-         const double bid = SymbolInfoDouble(s.symbol, SYMBOL_BID);
-         if(bid > 0.0 && bid + 1.0e-12 >= entry + trigger)
-            hit = true;
-         else if(CRT_XmlHitTpNow(s.symbol, s.biasTf, s.bias, s.retestTime,
-                                 entry + trigger, entry))
-            hit = true;
-      }
-      else if(s.bias == CRT_BEARISH)
-      {
-         lockSl = entry - lockDist;
-         const double ask = SymbolInfoDouble(s.symbol, SYMBOL_ASK);
-         if(ask > 0.0 && ask - 1.0e-12 <= entry - trigger)
-            hit = true;
-         else if(CRT_XmlHitTpNow(s.symbol, s.biasTf, s.bias, s.retestTime,
-                                 entry, entry - trigger))
-            hit = true;
-      }
-      if(!hit || lockSl <= 0.0)
-         return;
-
-      s.m1bLockDone = true;
-      const int digits = (int)SymbolInfoInteger(s.symbol, SYMBOL_DIGITS);
-      Print("CRT M1B lock — ", PairName(s.symbol),
-            " 1:2.5R → SL@1:2 ", DoubleToString(lockSl, digits),
-            " | run to TP2");
-
-      if(!InpTakeTrades || !s.taken)
-         return;
-
-      const double tpKeep = CRT_NormPx(s.symbol, TpFull(s));
-      const double slPx = CRT_NormPx(s.symbol, lockSl);
-      g_cf_trade.SetExpertMagicNumber(CRT_TRADE_MAGIC);
-      g_cf_trade.SetDeviationInPoints(InpSlippagePoints);
-      g_cf_trade.SetTypeFillingBySymbol(s.symbol);
-
-      for(int i = PositionsTotal() - 1; i >= 0; i--)
-      {
-         const ulong t = PositionGetTicket(i);
-         if(t == 0 || !PositionSelectByTicket(t))
-            continue;
-         if(PositionGetString(POSITION_SYMBOL) != s.symbol)
-            continue;
-         if((ulong)PositionGetInteger(POSITION_MAGIC) != CRT_TRADE_MAGIC)
-            continue;
-         if(!CommentIsM1B(PositionGetString(POSITION_COMMENT)))
-            continue;
-
-         // Drop any early trail arm — M1B keeps fixed TP2 after lock.
-         GlobalVariableDel("CF_RUN_" + IntegerToString((long)t));
-         const double curTp = PositionGetDouble(POSITION_TP);
-         const double useTp = (curTp > 0.0) ? curTp : tpKeep;
-         if(!g_cf_trade.PositionModify(t, slPx, useTp))
-            Print("CRT M1B lock — modify failed ticket=",
-                  IntegerToString((long)t), " ret=",
-                  g_cf_trade.ResultRetcode(), " ",
-                  g_cf_trade.ResultRetcodeDescription());
-      }
-   }
-
-   // TP1: close 50% of each live CRT leg (Model 1A + 1B) and move SL to entry.
+   // TP1: close half the OTE position and move its SL to entry.
    void BankTp1(SCRTEntrySlot &s, const string pair, const string tf)
    {
       if(s.tp1Done)
          return;
 
-      if(!InpTakeTrades || !s.taken)
+      if(!HasAnyEntry(s))
       {
          s.tp1Done = true;
          s.tp1Time = TimeCurrent();
-         CRT_XmlMarkTp1Banked(pair, tf, s.confirmTime, Tp1DualComment(s));
+         CRT_XmlMarkTp1Banked(pair, tf, s.confirmTime, Tp1OteComment(s));
          Print("CRT TP1 — ", PairName(s.symbol), " ", TfSpoken(s.biasTf),
                " banked (journal). SL→entry; runner to TP2.");
          return;
@@ -2354,6 +2969,8 @@ private:
             continue;
          if((ulong)PositionGetInteger(POSITION_MAGIC) != CRT_TRADE_MAGIC)
             continue;
+         if(!CommentIsOTE(PositionGetString(POSITION_COMMENT)))
+            continue;
          const int n = ArraySize(tickets);
          ArrayResize(tickets, n + 1);
          tickets[n] = t;
@@ -2362,15 +2979,15 @@ private:
       {
          s.tp1Done = true;
          s.tp1Time = TimeCurrent();
-         CRT_XmlMarkTp1Banked(pair, tf, s.confirmTime, Tp1DualComment(s));
+         s.midBeDone = true;
+         CRT_XmlMarkTp1Banked(pair, tf, s.confirmTime, Tp1OteComment(s));
          Print("CRT TP1 — ", PairName(s.symbol), " no live position to partial.");
          return;
       }
 
       double closedSum = 0.0;
       bool anyLeft = false;
-      const double bePlan = CRT_NormPx(s.symbol,
-                                      (s.fillPrice > 0.0) ? s.fillPrice : s.entry);
+      bool skippedPartial = false;
       const double tpKeepPlan = CRT_NormPx(s.symbol, TpFull(s));
       g_cf_trade.SetExpertMagicNumber(CRT_TRADE_MAGIC);
       g_cf_trade.SetDeviationInPoints(InpSlippagePoints);
@@ -2382,42 +2999,69 @@ private:
             continue;
          const double vol = PositionGetDouble(POSITION_VOLUME);
          const double openPx = PositionGetDouble(POSITION_PRICE_OPEN);
+         const double currentSl = PositionGetDouble(POSITION_SL);
          const double curTp = PositionGetDouble(POSITION_TP);
          if(s.fillPrice <= 0.0 && openPx > 0.0)
             s.fillPrice = openPx;
 
-         const double closed = CRT_CloseHalfPosition(s.symbol, tickets[k], vol);
-         if(closed <= 0.0)
+         if(!Tp1TicketBanked(s, tickets[k]))
          {
-            Print("CRT TP1 — ", PairName(s.symbol), " partial failed ticket=",
-                  IntegerToString((long)tickets[k]), "; will retry");
-            return;
+            bool skipped = false;
+            const double closed = CRT_CloseHalfPosition(
+               s.symbol, tickets[k], vol, skipped);
+            if(closed <= 0.0 && !skipped)
+            {
+               Print("CRT TP1 — ", PairName(s.symbol),
+                     " partial failed ticket=",
+                     IntegerToString((long)tickets[k]), "; will retry");
+               return;
+            }
+            if(closed > 0.0)
+               closedSum += closed;
+            if(skipped)
+            {
+               skippedPartial = true;
+               Print("CRT TP1 — ", PairName(s.symbol), " ticket=",
+                     IntegerToString((long)tickets[k]),
+                     " volume too small for a valid runner; keeping full size to TP2.");
+            }
+            MarkTp1TicketBanked(s, tickets[k]);
          }
-         closedSum += closed;
 
          if(!PositionSelectByTicket(tickets[k]))
             continue;
          anyLeft = true;
-         const double be = CRT_NormPx(s.symbol,
-                                     (s.fillPrice > 0.0) ? s.fillPrice : openPx);
+         const double be = CRT_NormPx(s.symbol, openPx);
          const double tpKeep = (curTp > 0.0) ? curTp : tpKeepPlan;
-         if(be > 0.0 && !g_cf_trade.PositionModify(tickets[k], be, tpKeep))
+         const bool alreadyAtOrBeyondBe = (s.bias == CRT_BULLISH ?
+            currentSl >= be : (currentSl > 0.0 && currentSl <= be));
+         const double nextSl = alreadyAtOrBeyondBe ? currentSl : be;
+         const double point = SymbolInfoDouble(s.symbol, SYMBOL_POINT);
+         if(be > 0.0 &&
+            (MathAbs(nextSl - currentSl) > point * 0.5 ||
+             MathAbs(tpKeep - curTp) > point * 0.5))
          {
-            Print("CRT TP1 — BE modify failed ", s.symbol, " ticket=",
-                  IntegerToString((long)tickets[k]), " ret=",
-                  g_cf_trade.ResultRetcode(), " ",
-                  g_cf_trade.ResultRetcodeDescription());
+            const bool modified =
+               g_cf_trade.PositionModify(tickets[k], nextSl, tpKeep);
+            const uint retcode = g_cf_trade.ResultRetcode();
+            if(!modified || (retcode != TRADE_RETCODE_DONE &&
+                             retcode != TRADE_RETCODE_NO_CHANGES))
+               Print("CRT TP1 — BE modify failed ", s.symbol, " ticket=",
+                     IntegerToString((long)tickets[k]), " ret=",
+                     retcode, " ", g_cf_trade.ResultRetcodeDescription());
          }
       }
 
       s.tp1Done = true;
       s.tp1Time = TimeCurrent();
-      CRT_XmlMarkTp1Banked(pair, tf, s.confirmTime, Tp1DualComment(s));
+      s.midBeDone = MoveOtePositionsToBreakeven(s);
+      CRT_XmlMarkTp1Banked(pair, tf, s.confirmTime, Tp1OteComment(s));
       const int digits = (int)SymbolInfoInteger(s.symbol, SYMBOL_DIGITS);
       Print("CRT TP1 — ", PairName(s.symbol),
             " closed ", DoubleToString(closedSum, 2),
-            " lots (50% each leg), SL→entry ",
-            DoubleToString(bePlan > 0.0 ? bePlan : s.entry, digits),
+            skippedPartial ? " lots; small leg kept whole, SL→entry " :
+                             " lots (partial bank), SL→entry ",
+            DoubleToString(FirstBreakEvenLevel(s), digits),
             anyLeft ? ", runners→TP2" : " (no runner left)");
    }
 
@@ -2426,7 +3070,6 @@ private:
       TrackXml(s);
       if(s.ready)
       {
-         LogReady(s);
          Take(s);
          return;
       }
@@ -2488,7 +3131,6 @@ private:
                TfSpoken(s.biasTf), " pass=", TimeToString(s.passTime),
                " → wait retest");
       TrackXml(s);
-      LogReady(s);
       Take(s);
       if(base.enableDebug && s.ready)
          return;
@@ -2520,6 +3162,11 @@ private:
       if(r.confirmationTime <= 0)
          return;
       Upsert(sym, biasTf, r);
+      // Process this confirmed setup before scanning the rest of the watchlist.
+      const int idx = Find(sym, biasTf);
+      if(idx >= 0 && m_slot[idx].seen &&
+         m_slot[idx].confirmTime == r.confirmationTime && m_slot[idx].bias == r.bias)
+         PollSlot(m_slot[idx], base);
    }
 
    void RefreshTf(string &symbols[], const SCRTEngineConfig &base, const ENUM_TIMEFRAMES biasTf)
@@ -2541,10 +3188,16 @@ private:
          RefreshOne(symbols[i], base, biasTf);
       }
 
-      for(int i = m_count - 1; i >= 0; i--)
+      for(int i = m_count - 1; i >= 0; )
       {
          if(m_slot[i].biasTf == biasTf && !m_slot[i].seen)
-            RemoveAt(i);
+         {
+            const int countBefore = m_count;
+            PruneUnseenAt(i);
+            if(m_count < countBefore)
+               continue;
+         }
+         i--;
       }
    }
 
@@ -2593,10 +3246,13 @@ private:
    }
 
 public:
+   void ProtectOte1Pending() { m_pendingGuard.Scan(CRT_TRADE_MAGIC, true); }
+
    CCRTEntry()
    {
       m_count = 0;
       m_lastCheck = 0;
+      m_lastOteGatePoll = 0;
       m_chartVisualsOn = false;
       m_cisdPaintSig = "";
       ArrayInitialize(m_biasBar, 0);
@@ -2679,14 +3335,17 @@ public:
    void Update(string &symbols[], const SCRTEngineConfig &base,
                const ENUM_CRT_BIAS setupBias = CRT_NONE)
    {
+      m_pendingGuard.Scan(CRT_TRADE_MAGIC);
+      ForceCloseMisalignedOtePositions();
+
       if(ArraySize(symbols) >= 1)
       {
          CRT_SheetArm();
 
-         for(int i = 0; i < 8; i++)
+         for(int i = 0; i < 10; i++)
          {
             const ENUM_TIMEFRAMES tf = BiasTfAt(i);
-            if(!CRT_BiasTfAllowed(tf))
+            if(!EntryBiasTfAllowed(tf))
                continue;
             const datetime bar = iTime(_Symbol, tf, 0);
             if(bar == 0 || bar == m_biasBar[i])
@@ -2697,6 +3356,32 @@ public:
 
          // Fast revalidate so journal/sheet picks up new/dead CRT quickly.
          const datetime now = TimeCurrent();
+         if(now > 0 && (m_lastOteGatePoll == 0 || now < m_lastOteGatePoll ||
+                         (now - m_lastOteGatePoll) >= 5))
+         {
+            m_lastOteGatePoll = now;
+            uint checkedGroups[];
+            for(int j = 0; j < ArraySize(symbols); j++)
+            {
+               if(symbols[j] == "")
+                  continue;
+               const uint group = CRT_OteGateGroup(symbols[j]);
+               bool seen = false;
+               for(int k = 0; k < ArraySize(checkedGroups); k++)
+                  if(checkedGroups[k] == group)
+                     seen = true;
+               if(seen)
+                  continue;
+               const int count = ArraySize(checkedGroups);
+               if(ArrayResize(checkedGroups, count + 1) != count + 1)
+                  break;
+               checkedGroups[count] = group;
+               bool active = false;
+               double token = 0.0;
+               if(CRT_OteGateReadActive(group, active, token) && active)
+                  CRT_OteGatePoll(symbols[j]);
+            }
+         }
          if(m_lastCheck == 0 || (now - m_lastCheck) >= 2)
          {
             m_lastCheck = now;

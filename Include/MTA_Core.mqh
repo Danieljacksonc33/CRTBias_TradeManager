@@ -9,6 +9,7 @@
 
 #include <Trade\Trade.mqh>
 #include "SwingTrail.mqh"
+#include "CRT_OteMidStop.mqh"
 
 #define CF_MAX_TRACK 128
 
@@ -72,17 +73,22 @@ double CF_CrtTarget(const long type, const double entry)
    return(g_cf_crtLow);
 }
 
-// Buy: CRT high is at least 3R plus spread. Sell: CRT low, same distance.
-bool CF_RewardOk(const long type, const double entry, const double risk, const double spread)
+bool CF_RewardAtTarget(const long type, const double entry, const double risk,
+                       const double spread, const double target)
 {
    if(entry <= 0.0 || risk <= 0.0 || spread < 0.0)
       return(false);
-   const double target = CF_CrtTarget(type, entry);
    if(target <= 0.0)
       return(false);
    const double reward = (type == POSITION_TYPE_BUY) ? (target - entry) : (entry - target);
    const double need = risk * 3.0 + spread;
    return(reward >= need);
+}
+
+// Buy: CRT high is at least 3R plus spread. Sell: CRT low, same distance.
+bool CF_RewardOk(const long type, const double entry, const double risk, const double spread)
+{
+   return(CF_RewardAtTarget(type, entry, risk, spread, CF_CrtTarget(type, entry)));
 }
 
 // Bullish buy: the CRT high itself. Bearish sell: the CRT low itself.
@@ -296,10 +302,13 @@ bool CF_Modify(const ulong ticket, const double newSl, const double newTp,
    double slNorm = NormalizeDouble(newSl, digits);
    double tpNorm = (newTp > 0.0) ? NormalizeDouble(newTp, digits) : 0.0;
 
-   if(!g_cf_trade.PositionModify(ticket, slNorm, tpNorm))
+   const bool modified = g_cf_trade.PositionModify(ticket, slNorm, tpNorm);
+   const uint retcode = g_cf_trade.ResultRetcode();
+   if(!modified || (retcode != TRADE_RETCODE_DONE &&
+                    retcode != TRADE_RETCODE_NO_CHANGES))
    {
       PrintFormat("CRTBias+Trademanager: modify fail #%I64u %u %s | %s",
-                  ticket, g_cf_trade.ResultRetcode(),
+                  ticket, retcode,
                   g_cf_trade.ResultRetcodeDescription(), note);
       return(false);
    }
@@ -317,10 +326,11 @@ void CF_Notify(const string msg)
 // M2 SwingTrail — same body-close BOS rule as RatPoison (Musumari / W/M).
 bool CF_SwingTrailSl(const string symbol, const long type,
                      const double currentSl, const double bid, const double ask,
-                     const double point, double &outSl, const datetime sinceTime)
+                     const double point, double &outSl, const datetime sinceTime,
+                     const bool retainApplied = false)
 {
    return(SwingTrailSuggestSlForPosition(symbol, type, currentSl, bid, ask, point,
-                                         outSl, sinceTime));
+                                         outSl, sinceTime, retainApplied));
 }
 
 double CF_SlAtRisk(const long type, const double entry, const double risk, const double rMult)
@@ -370,11 +380,36 @@ void CF_ManagePositions()
 
       string symbol = PositionGetString(POSITION_SYMBOL);
       ulong magic = (ulong)PositionGetInteger(POSITION_MAGIC);
+#ifdef CRT_TRADE_MAGIC
+      const ulong positionId = (ulong)PositionGetInteger(POSITION_IDENTIFIER);
+      const bool savedMid = magic == (ulong)CRT_TRADE_MAGIC && positionId != 0 &&
+                            GlobalVariableCheck(CRT_OteMidStopKey(positionId));
+      if(savedMid && !GlobalVariableCheck(CF_RunKey(ticket)) &&
+         GlobalVariableSet(CF_RunKey(ticket), 1.0) == 0)
+         PrintFormat("CRT OTE trail: cannot recover runner ticket #%I64u", ticket);
+#endif
       if(!CF_PositionMatchesFilters(symbol, magic))
+      {
+#ifdef CRT_TRADE_MAGIC
+         if(magic != (ulong)CRT_TRADE_MAGIC ||
+            StringFind(PositionGetString(POSITION_COMMENT), "OTE") < 0 ||
+            !GlobalVariableCheck(CF_RunKey(ticket)))
+            continue;
+#else
          continue;
+#endif
+      }
 
       managed++;
 
+#ifdef CRT_TRADE_MAGIC
+      if(magic == (ulong)CRT_TRADE_MAGIC)
+      {
+         CRT_OteRetryMidStop(ticket, g_cf_trade);
+         if(!PositionSelectByTicket(ticket))
+            continue;
+      }
+#endif
       double entry = PositionGetDouble(POSITION_PRICE_OPEN);
       double sl    = PositionGetDouble(POSITION_SL);
       double tp    = PositionGetDouble(POSITION_TP);
@@ -407,6 +442,10 @@ void CF_ManagePositions()
       double profitDist = (type == POSITION_TYPE_BUY) ? (bid - entry) : (entry - ask);
       double profitR = profitDist / risk;
 
+      bool preserveCrtTp = false;
+#ifdef CRT_TRADE_MAGIC
+      preserveCrtTp = (magic == (ulong)CRT_TRADE_MAGIC && tp > 0.0);
+#endif
       bool wasRunner = g_cf_track[idx].runner;
       bool wasBe     = g_cf_track[idx].be_done;
 
@@ -415,8 +454,11 @@ void CF_ManagePositions()
          g_cf_track[idx].runner = true;
 
       const double spread = CF_Spread(symbol);
-      const double crtTarget = CF_CrtTarget(type, entry);
-      const bool rewardOk = CF_RewardOk(type, entry, risk, spread);
+      // CRT entries carry their own setup-specific TP, which may differ from the chart's current CRT.
+      const double crtTarget = (preserveCrtTp ? tp : CF_CrtTarget(type, entry));
+      const bool rewardOk = (preserveCrtTp ?
+                             CF_RewardAtTarget(type, entry, risk, spread, crtTarget) :
+                             CF_RewardOk(type, entry, risk, spread));
       if(rewardOk && CF_OnePipBeforeTarget(type, bid, ask, crtTarget, CF_Pip(symbol)))
       {
          g_cf_track[idx].runner = true;
@@ -438,7 +480,20 @@ void CF_ManagePositions()
       {
          const datetime opened = (datetime)PositionGetInteger(POSITION_TIME);
          double trail = targetSl;
-         if(CF_SwingTrailSl(symbol, type, targetSl, bid, ask, point, trail, opened))
+         const int savedDir = SwingTrailDayDir();
+         bool oteRunner = false;
+#ifdef CRT_TRADE_MAGIC
+         if(magic == (ulong)CRT_TRADE_MAGIC &&
+            StringFind(PositionGetString(POSITION_COMMENT), "OTE") >= 0)
+         {
+            SwingTrailSetDayDir(0);
+            oteRunner = true;
+         }
+#endif
+         const bool trailReady = CF_SwingTrailSl(symbol, type, targetSl, bid, ask,
+                                                 point, trail, opened, oteRunner);
+         SwingTrailSetDayDir(savedDir);
+         if(trailReady)
          {
             CF_RaiseSl(type, trail, targetSl, point, slChanged);
             trailPending = true;
@@ -457,7 +512,8 @@ void CF_ManagePositions()
       }
       else
       {
-         const double wantTp = CF_DefaultTp(type, entry, risk, spread);
+         const double wantTp = (preserveCrtTp ? tp :
+                                CF_DefaultTp(type, entry, risk, spread));
          if(wantTp > 0.0 && MathAbs(wantTp - tp) > point * 0.5)
          {
             useTp = wantTp;

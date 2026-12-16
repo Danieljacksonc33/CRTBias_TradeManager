@@ -3,7 +3,7 @@
 //+------------------------------------------------------------------+
 #property copyright "CRTBias+Trademanager"
 #property link      ""
-#property version   "3.07"
+#property version   "3.08"
 #property description "CRTBias+Trademanager — CRT bias + manual trade manager"
 
 #include "Include/CRT_Types.mqh"
@@ -15,6 +15,7 @@
 #include "Include/CRT_BarCountdown.mqh"   // first Inputs group (on/off)
 
 #include "Include/MTA_Inputs.mqh"
+#define CRT_TRADE_MAGIC 880011
 #include "Include/MTA_Core.mqh"
 #include "Include/CF_Ball.mqh"
 #include "Include/CRT_PendingCancel.mqh"
@@ -25,7 +26,9 @@ input group "=== EA Risk (Initial Deposit — strict) ==="
 input double InpInitialDeposit = 1000.0; // InitialDeposit ($) — change manually to update risk
 
 input group "=== Take trade ==="
-input bool InpTakeTrades = false; // true = take the CISD entry, false = do not take
+input bool InpTakeTrades = false; // Live OTE entry gate; keep off unless intentionally trading live
+input bool InpTesterTakeTrades = true; // Tester-only OTE entry gate; does not enable live trading
+input bool InpForceCloseMisalignedOte = true; // Close CRT OTE positions when active Bias/Ret no longer allows their side
 
 #include "Include/CRT_Risk.mqh"
 #include "Include/CRT_TurtleBiasWire.mqh"
@@ -119,7 +122,7 @@ input bool EnableDebug = false;
 input group "=== CRT sheet ==="
 input bool   InpCrtSheetEnable = true; // Log a live entry tag on the CRT page
 input string InpCrtSheetUrl    =
-   "https://script.google.com/macros/s/AKfycbzg3oC8ULmNnnGx2DVeaZJ7tJVOVfO-idog2zY7YsT0B3foxqmWQWme0OATddATwwSm/exec";
+   "";
 
 #include "Include/CRT_Objects.mqh"
 
@@ -127,6 +130,7 @@ CCRTApp g_crtApp;
 
 int OnInit()
 {
+   g_crtApp.Entry.ProtectOte1Pending();
    // Clear stuck CISD arrows/lines from a prior attach that failed to wipe.
    CRT_WipeEverythingOnRemove();
    return(g_crtApp.OnInit());
@@ -143,6 +147,14 @@ void OnDeinit(const int reason)
 void OnTimer()
 {
    g_crtApp.OnTimer();
+}
+
+void OnTradeTransaction(const MqlTradeTransaction &trans,
+                        const MqlTradeRequest &request,
+                        const MqlTradeResult &result)
+{
+   CRT_XmlTradeChanged();
+   g_crtApp.Entry.ProtectOte1Pending();
 }
 
 void OnChartEvent(const int id,
